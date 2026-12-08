@@ -39,7 +39,7 @@ describe("published host integration bundle", () => {
         ["pack", "--dry-run", "--json", "--ignore-scripts", "--cache", cache],
         { cwd: PACKAGE_ROOT, maxBuffer: 5 * 1024 * 1024 },
       );
-      const parsed = JSON.parse(stdout);
+      const parsed: unknown = JSON.parse(stdout);
       const reports: PackReport[] = Array.isArray(parsed)
         ? (parsed as PackReport[])
         : Object.values(parsed as Record<string, PackReport>);
