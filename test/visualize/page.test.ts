@@ -20,7 +20,7 @@ const PINNED_CDN_SCRIPTS = [
   },
   {
     name: "dompurify",
-    src: "https://cdn.jsdelivr.net/npm/dompurify@3.4.12/dist/purify.min.js",
+    src: "https://cdn.jsdelivr.net/npm/dompurify@3.5.0/dist/purify.min.js",
   },
   {
     name: "mermaid",
