@@ -49,6 +49,7 @@ overrides:
   "@modelcontextprotocol/sdk": ^1.32.2
   "@azure/msal-node": ^7.1.1
   body-parser: ^2.4.0
+  es-toolkit: ^1.53.1
 minimumReleaseAgeExclude:
   - "launch-editor@2.14.2"
   - "vite@8.3.7"
@@ -58,6 +59,7 @@ minimumReleaseAgeExclude:
   - "@azure/msal-node"
   - "@azure/msal-common"
   - "body-parser"
+  - "es-toolkit"
   - "@langchain/core@1.2.4"
   - "@langchain/openai"
   - "@langchain/openai@1.5.4"
