@@ -8,6 +8,7 @@ import {
   submitRepositoryPlan,
   type ActiveRepositoryRun,
 } from "../../generation/repository-run.js";
+import { toHostActiveBeginView } from "./begin-view.js";
 import { HostIntegrationError } from "./errors.js";
 import {
   BeginInput,
@@ -27,6 +28,13 @@ import {
 } from "./protocol.js";
 import { resolveRepositoryRoot } from "./repository-root.js";
 import { createRetrievalTools } from "./retrieval-tools.js";
+import { resolveLanguage } from "../../platform/language.js";
+import { RepositoryWikiConfigError } from "../../repository-wiki/config.js";
+import {
+  normalizeRepositoryWikiDirectory,
+  RepositoryWikiPathError,
+} from "../../repository-wiki/paths.js";
+import { prepareRepositoryWikiLocation } from "../../repository-wiki/preparation.js";
 
 /**
  * Stable host identity and optional deterministic clock for the MCP adapter.
@@ -128,9 +136,31 @@ export class HostSessionManager {
   async begin(input: BeginRequest): Promise<unknown> {
     return this.runOperation(async () => {
       const root = await resolveRepositoryRoot(input.root);
+      const language = resolveLanguage(input.language);
+      if (language.kind === "unrecognized") {
+        throw new HostIntegrationError("invalid_input", language.message);
+      }
+      const requestedDirectory = input.wikiDirectory
+        ? normalizeRepositoryWikiDirectory(input.wikiDirectory)
+        : undefined;
+      if (
+        this.active &&
+        requestedDirectory &&
+        requestedDirectory !== this.active.location.directory
+      ) {
+        throw new HostIntegrationError(
+          "invalid_state",
+          `The active OpenWiki run uses ${JSON.stringify(this.active.location.directory)}; finish it before selecting ${JSON.stringify(requestedDirectory)}.`,
+        );
+      }
+      const prepared = await prepareRepositoryWikiLocation(root, {
+        mode: input.mode,
+        requestedDirectory,
+      });
       const result = await beginRepositoryRun({
         root,
         mode: input.mode,
+        wikiLocation: prepared.location,
         language: input.language,
         force: input.force,
         actor: {
@@ -146,7 +176,7 @@ export class HostSessionManager {
       }
 
       this.active = result.run;
-      return result.view;
+      return toHostActiveBeginView(result.view);
     });
   }
 
@@ -162,6 +192,7 @@ export class HostSessionManager {
       return submitRepositoryPlan(run, {
         pages: input.pages,
         deletePages: input.deletePages,
+        deferUnplannedClaimIssues: input.deferUnplannedClaimIssues,
       });
     });
   }
@@ -179,7 +210,9 @@ export class HostSessionManager {
     });
   }
 
-  /** Returns a pending page job's complete Claims only when requested. */
+  /**
+   * Returns a pending page job's complete Claims only when requested.
+   */
   async inspectPageClaims(input: InspectPageClaimsRequest): Promise<unknown> {
     return this.runOperation(() => {
       const run = this.requireSession(input.runId);
@@ -226,21 +259,21 @@ export class HostSessionManager {
       {
         name: "openwiki_begin",
         description:
-          "Start or resume OpenWiki repository generation. Returns status=noop for a clean update, otherwise the durable planning/generation run state. An unrecognized `language` fails the call with invalid_input instead of starting a run.",
+          "Start or resume OpenWiki repository generation. Pass wikiDirectory only when the user explicitly requests a repository-relative location; the returned wikiDirectory is authoritative for every later path. Returns status=noop for a clean update, otherwise the durable planning/generation run state. Long lists are capped, with exact changedPathCount and claimIssueCount totals: when a changedPathsTruncated flag is true, find the rest with `git diff --name-only <baseGitHead>..HEAD` (not on a fullReview window), `git diff --name-only HEAD` and `git ls-files --others --exclude-standard`, leaving out wikiDirectory and .openwikiignore paths; claimIssuePages names every page with a Claims issue. An unrecognized `language` or unsafe directory fails the call with invalid_input instead of starting a run.",
         schema: BeginInput,
         handle: async (input) => this.begin(BeginInput.parse(input)),
       },
       {
         name: "openwiki_submit_plan",
         description:
-          "Submit the final canonical page plan. OpenWiki validates it and durably persists the ordered PageJob queue before accepting it.",
+          "Submit the final canonical page plan using actual paths below the wikiDirectory returned by openwiki_begin. OpenWiki validates it and durably persists the ordered PageJob queue before accepting it.",
         schema: SubmitPlanInput,
         handle: async (input) => this.submitPlan(SubmitPlanInput.parse(input)),
       },
       {
         name: "openwiki_next_page",
         description:
-          "Return the first pending page job, its Claim count, and only stale or unresolved Claims requiring an explicit decision; current issue-free Claims remain compact unless inspected on demand.",
+          "Return the first pending page job with its actual writable path, Claim count, and only stale or unresolved Claims requiring an explicit decision; current issue-free Claims remain compact unless inspected on demand.",
         schema: NextPageInput,
         handle: async (input) => this.nextPage(NextPageInput.parse(input)),
       },
@@ -255,7 +288,7 @@ export class HostSessionManager {
       {
         name: "openwiki_submit_page",
         description:
-          "Complete the pending page job after its Markdown is written. Submit only sparse decisions: confirmedClaimIds for rechecked issue Claims retained unchanged, claims for revisions or additions, and retractedClaimIds for removals. Other current Claims are retained automatically. The final page and reconciled Claim set must agree.",
+          "Complete the pending page job after its Markdown is written. Submit only sparse decisions: confirmedClaimIds for rechecked issue Claims retained unchanged, claims for revisions or additions, and retractedClaimIds for removals. Other current Claims are retained automatically. Every new or revised Claim must cite supporting lines for each file using repo://<repository-relative-path>#Lx-Ly. The final page and reconciled Claim set must agree.",
         schema: SubmitPageInput,
         handle: async (input) => this.submitPage(SubmitPageInput.parse(input)),
       },
@@ -323,6 +356,12 @@ export class HostSessionManager {
  * @returns The mapped integration error or the original unknown error.
  */
 function mapRepositoryRunError(error: unknown): unknown {
+  if (
+    error instanceof RepositoryWikiConfigError ||
+    error instanceof RepositoryWikiPathError
+  ) {
+    return new HostIntegrationError("invalid_input", error.message);
+  }
   if (!(error instanceof RepositoryRunError)) return error;
 
   switch (error.code) {

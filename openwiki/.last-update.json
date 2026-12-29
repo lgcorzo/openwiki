@@ -1,8 +1,8 @@
 {
-  "updatedAt": "2026-10-09T08:21:26.286Z",
+  "updatedAt": "2026-12-20T08:12:38.088Z",
   "command": "update",
-  "gitHead": "d1c7fc75a6a906da258cd94dbcb1602f98516480",
+  "gitHead": "85556f6616f5db3f80fbfc82dd0c9ee4c73623f2",
   "model": "z-ai/glm-5.2",
-  "status": "complete",
+  "status": "interrupted",
   "language": "en"
 }

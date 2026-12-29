@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { UPDATE_METADATA_PATH } from "../../src/config/constants.ts";
+import { ClaimsStore } from "../../src/claims/brains/code/store.ts";
 import {
   readWikiSections,
   searchWiki,
@@ -71,16 +71,30 @@ async function createRoot(): Promise<string> {
 async function createLinkedRoot(
   workspace: string,
   name: string,
+  wikiDirectory = "openwiki",
 ): Promise<string> {
   const root = path.join(workspace, name);
   await mkdir(path.join(root, ".git"), { recursive: true });
-  await mkdir(path.join(root, "openwiki/architecture"), { recursive: true });
+  await mkdir(path.join(root, wikiDirectory, "architecture"), {
+    recursive: true,
+  });
   await writeFile(
-    path.join(root, "openwiki/quickstart.md"),
+    path.join(root, wikiDirectory, "quickstart.md"),
     `# ${name} quickstart\n`,
     "utf8",
   );
-  await writeFile(path.join(root, UPDATE_METADATA_PATH), "{}\n", "utf8");
+  await writeFile(
+    path.join(root, wikiDirectory, ".last-update.json"),
+    "{}\n",
+    "utf8",
+  );
+  if (wikiDirectory !== "openwiki") {
+    await writeFile(
+      path.join(root, ".openwiki.json"),
+      `${JSON.stringify({ wikiDirectory })}\n`,
+      "utf8",
+    );
+  }
   return root;
 }
 
@@ -143,6 +157,45 @@ afterEach(async () => {
 });
 
 describe("repository wiki retrieval", () => {
+  test("searches and reads actual paths across a mixed-directory workspace", async () => {
+    const workspace = await mkdtemp(
+      path.join(os.tmpdir(), "openwiki-retrieval-mixed-"),
+    );
+    temporaryRoots.push(workspace);
+    const current = await createLinkedRoot(workspace, "current");
+    const custom = await createLinkedRoot(workspace, "custom", "docs");
+    await writeFile(
+      path.join(custom, "docs/architecture/runtime.md"),
+      page({
+        title: "Runtime",
+        description: "Custom runtime behavior.",
+        source: "src/runtime.ts",
+        body: "## Startup\n\nThe CYAN_START token begins custom startup.",
+      }),
+      "utf8",
+    );
+    await saveWikiWorkspaces([{ name: "Platform", roots: [current, custom] }], {
+      configDirectory: process.env.OPENWIKI_CONFIG_DIR,
+    });
+
+    const response = requireSearchResults(
+      await searchWiki(current, { query: "CYAN_START" }),
+    );
+    const result = response.results[0];
+    expect(result).toMatchObject({
+      ref: ["docs/architecture/runtime.md#startup"],
+      wiki: "custom",
+    });
+    const read = await readWikiSections(current, {
+      page: result?.ref[0]?.split("#")[0] ?? "",
+      sections: ["startup"],
+      wiki: result?.wiki,
+    });
+    expect(read.page).toBe("docs/architecture/runtime.md");
+    expect(read.sections[0]?.content).toContain("CYAN_START");
+    expect(read.wiki).toBe("custom");
+  });
+
   test("introduction matches return a reference that reads the matching prose", async () => {
     const root = await createRoot();
     await writeFile(
@@ -418,6 +471,120 @@ describe("repository wiki retrieval", () => {
     ]);
   });
 
+  test("read returns recorded sources and Claim versions only when requested", async () => {
+    const root = await createRoot();
+    const pagePath = path.join(root, "openwiki/architecture/service.md");
+    await writeFile(
+      pagePath,
+      [
+        "---",
+        "type: architecture",
+        "title: Service limit",
+        "description: Describes the configured request item limit.",
+        "tags: [service]",
+        "sources:",
+        "  - id: service-source",
+        "    resource: repo://src/service.ts#L1-L1",
+        "  - id: config-source",
+        "    resource: repo://src/config.ts",
+        "---",
+        "",
+        "# Service limit",
+        "",
+        "## Contract",
+        "",
+        "The service accepts at most ten items.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    const store = new ClaimsStore(root);
+    const evidenceVersion = `sha256:${"b".repeat(64)}`;
+    await store.writePage("/openwiki/architecture/service.md", {
+      schemaVersion: 1,
+      pageVersion: await store.hashPage("/openwiki/architecture/service.md"),
+      claims: [
+        {
+          id: "claim-service-limit",
+          statement: "The service accepts at most ten items.",
+          evidence: [
+            {
+              resource: "repo://src/service.ts#L1-L1",
+              version: evidenceVersion,
+            },
+          ],
+        },
+      ],
+    });
+
+    const request = {
+      page: "openwiki/architecture/service.md",
+      sections: ["contract"],
+    } as const;
+    await expect(readWikiSections(root, request)).resolves.not.toHaveProperty(
+      "provenance",
+    );
+    await expect(
+      readWikiSections(root, { ...request, includeProvenance: true }),
+    ).resolves.toEqual({
+      page: "openwiki/architecture/service.md",
+      sections: [
+        {
+          section: "contract",
+          content: "## Contract\n\nThe service accepts at most ten items.",
+        },
+      ],
+      provenance: {
+        sources: [
+          {
+            id: "service-source",
+            resource: "repo://src/service.ts#L1-L1",
+          },
+          {
+            id: "config-source",
+            resource: "repo://src/config.ts",
+          },
+        ],
+        claims: [
+          {
+            id: "claim-service-limit",
+            evidence: [
+              {
+                resource: "repo://src/service.ts#L1-L1",
+                version: evidenceVersion,
+              },
+            ],
+          },
+        ],
+      },
+    });
+  });
+
+  test("read provenance is empty when a page has no persisted Claims", async () => {
+    const root = await createRoot();
+    await writeFile(
+      path.join(root, "openwiki/architecture/service.md"),
+      page({
+        title: "Service",
+        description: "Service operation guide.",
+        source: "src/service.ts",
+        body: "## Contract\n\nThe service accepts at most ten items.",
+      }),
+      "utf8",
+    );
+
+    const read = await readWikiSections(root, {
+      page: "openwiki/architecture/service.md",
+      sections: ["contract"],
+      includeProvenance: true,
+    });
+
+    expect(read.provenance).toEqual({
+      sources: [{ id: "source", resource: "repo://src/service.ts" }],
+      claims: [],
+    });
+  });
+
   test("read keeps every duplicate heading reachable when one already owns the suffix", async () => {
     const root = await createRoot();
     await writeFile(
@@ -514,6 +681,49 @@ describe("repository wiki retrieval", () => {
     ]);
   });
 
+  test("keeps combining marks in heading anchors like GitHub", async () => {
+    const root = await createRoot();
+    await writeFile(
+      path.join(root, "openwiki/architecture/translation.md"),
+      page({
+        title: "Translation",
+        description: "Translated page behavior.",
+        source: "src/translation.ts",
+        body: [
+          "## हिन्दी अनुवाद",
+          "",
+          "The Hindi token is SAFFRON_HINDI.",
+          "",
+          "## Café setup",
+          "",
+          "The decomposed accent token is SAFFRON_ACCENT.",
+        ].join("\n"),
+      }),
+      "utf8",
+    );
+
+    const references = [];
+    for (const query of ["SAFFRON_HINDI", "SAFFRON_ACCENT"]) {
+      const result = requireSearchResults(await searchWiki(root, { query }));
+      references.push(result.results[0]?.ref[0]);
+    }
+
+    // GitHub keeps Devanagari vowel signs and a decomposed acute accent in the anchor.
+    expect(references).toEqual([
+      "openwiki/architecture/translation.md#हिन्दी-अनुवाद",
+      "openwiki/architecture/translation.md#café-setup",
+    ]);
+
+    const read = await readWikiSections(root, {
+      page: "openwiki/architecture/translation.md",
+      sections: ["हिन्दी-अनुवाद", "café-setup"],
+    });
+    expect(read.sections.map(({ content }) => content)).toEqual([
+      "## हिन्दी अनुवाद\n\nThe Hindi token is SAFFRON_HINDI.",
+      "## Café setup\n\nThe decomposed accent token is SAFFRON_ACCENT.",
+    ]);
+  });
+
   test("linked search spans repositories and identifies results for exact reads", async () => {
     const workspace = await mkdtemp(
       path.join(os.tmpdir(), "openwiki-retrieval-"),
@@ -578,6 +788,25 @@ describe("repository wiki retrieval", () => {
             "## Route publication\n\nThe control plane publishes signed route snapshots to every data-plane cell.",
         },
       ],
+    });
+    await expect(
+      readWikiSections(dataPlane, {
+        wiki: "control-plane",
+        page: "openwiki/architecture/routing.md",
+        sections: ["route-publication"],
+        includeProvenance: true,
+      }),
+    ).resolves.toMatchObject({
+      wiki: "control-plane",
+      provenance: {
+        sources: [
+          {
+            id: "source",
+            resource: "repo://src/routes/reconciler.ts",
+          },
+        ],
+        claims: [],
+      },
     });
   });
 
@@ -699,6 +928,59 @@ describe("repository wiki retrieval", () => {
         sections: ["hidden"],
       }),
     ).rejects.toThrow("non-structural Markdown path");
+  });
+
+  test("excludes pages whose status is not current but keeps drafts", async () => {
+    // OKF §5.4: a value outside the vocabulary is not stable, so it is excluded
+    // like `deprecated`; `draft` is still current knowledge.
+    const root = await createRoot();
+    for (const [name, status] of [
+      ["reviewed", "reviewed"],
+      ["draft", "draft"],
+    ]) {
+      await writeFile(
+        path.join(root, `openwiki/architecture/${name}.md`),
+        page({
+          title: name,
+          description: `${name} notes.`,
+          source: `src/${name}.ts`,
+          body: `## Notes\n\n${name}only`,
+        }).replace("type: guide", `type: guide\nstatus: ${status}`),
+        "utf8",
+      );
+    }
+
+    await expect(searchWiki(root, { query: "reviewedonly" })).resolves.toEqual({
+      results: [],
+    });
+    const drafts = requireSearchResults(
+      await searchWiki(root, { query: "draftonly" }),
+    );
+    expect(drafts.results.flatMap((result) => result.ref)).toEqual([
+      "openwiki/architecture/draft.md#notes",
+    ]);
+  });
+
+  test("searches a scalar tags value as one tag", async () => {
+    // OKF §11.2 rule 2: a scalar `tags` value is one tag.
+    const root = await createRoot();
+    await writeFile(
+      path.join(root, "openwiki/architecture/service.md"),
+      page({
+        title: "Service",
+        description: "Service operation guide.",
+        source: "src/service.ts",
+        body: "## Logging\n\nLogs go to stdout.",
+      }).replace("type: guide", "type: guide\ntags: zanzibar"),
+      "utf8",
+    );
+
+    const response = requireSearchResults(
+      await searchWiki(root, { query: "zanzibar" }),
+    );
+    expect(response.results.flatMap((result) => result.ref)).toEqual([
+      "openwiki/architecture/service.md#logging",
+    ]);
   });
 
   test("read rejects structural pages and unknown sections", async () => {

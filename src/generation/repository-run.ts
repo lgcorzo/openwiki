@@ -1,13 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import path from "node:path";
 import { OpenWikiLocalShellBackend } from "../agent/docs-only-backend.js";
 import { OpenWikiIgnore } from "../agent/openwiki-ignore.js";
 import type { OpenWikiRunEvent, RunContext } from "../agent/types.js";
-import type { UpdateNoopStatus } from "../agent/utils.js";
+import type {
+  RepositoryCommitContext,
+  UpdateNoopStatus,
+} from "../agent/utils.js";
 import {
   createOpenWikiContentSnapshot,
   createRepositorySourceSnapshot,
   createRunContext,
   getRepositoryChangedPaths,
+  getRepositoryCommitContext,
+  isReadableGitCommit,
   getUpdateNoopStatus,
   persistRunMetadataIfChanged,
   writeLastUpdateMetadata,
@@ -31,6 +37,7 @@ import type {
   InspectedClaim,
   PageClaims,
 } from "../claims/brains/code/types.js";
+import { resolvePreserveLayout } from "../config/constants.js";
 import { ensureCodeModeRepoSetup } from "../ingestion/code-mode.js";
 import {
   parseFrontmatterFields,
@@ -47,6 +54,14 @@ import {
   resolveLanguage,
 } from "../platform/language.js";
 import { isFileNotFoundError } from "../platform/fs-errors.js";
+import type { RepositoryWikiLocation } from "../repository-wiki/config.js";
+import { assertRepositoryWikiPathSafe } from "../repository-wiki/ownership.js";
+import {
+  DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  normalizeRepositoryWikiDirectory,
+  RepositoryWikiPaths,
+  resolveRepositoryWikiRoot,
+} from "../repository-wiki/paths.js";
 import { RepositoryRunError } from "./errors.js";
 import {
   getCurrentRepositoryPageCompletion,
@@ -80,6 +95,11 @@ export interface BeginRepositoryRunInput {
    * Absolute Git repository root for the run.
    */
   root: string;
+
+  /**
+   * Prepared physical wiki location, omitted by callers not yet directory-aware.
+   */
+  wikiLocation?: RepositoryWikiLocation;
 
   /**
    * Repository generation command to start or resume.
@@ -120,6 +140,16 @@ export interface ActiveRepositoryRun {
    * Absolute Git repository root owned by the run.
    */
   root: string;
+
+  /**
+   * Physical repository wiki location resolved once for this run.
+   */
+  location: RepositoryWikiLocation;
+
+  /**
+   * Canonical actual-path policy shared by every durable subsystem.
+   */
+  wikiPaths: RepositoryWikiPaths;
 
   /**
    * Current authoritative state, replaced only after persistence succeeds.
@@ -164,6 +194,14 @@ export interface RepositoryPageUpdateWindow {
   changedPaths: string[];
 
   /**
+   * Newest commit messages after the baseline, as hints for the planner.
+   *
+   * Empty for full-review windows, while `.openwikiignore` is active, and when
+   * the history lookup fails.
+   */
+  commits: RepositoryCommitContext[];
+
+  /**
    * Whether the planner must review without a bounded historical baseline.
    */
   fullReview: boolean;
@@ -199,6 +237,11 @@ export interface ActiveBeginView {
   root: string;
 
   /**
+   * Actual repository-relative directory containing this wiki.
+   */
+  wikiDirectory: string;
+
+  /**
    * Repository generation command being executed.
    */
   mode: RepositoryRunMode;
@@ -232,6 +275,8 @@ export interface ActiveBeginView {
    * Repository-level OpenWiki instructions supplied to planning.
    */
   wikiGoal?: string;
+
+  lockedPagePaths?: string[];
 
   /**
    * Repository paths changed since the previous successful Git HEAD.
@@ -272,6 +317,11 @@ export interface NoopBeginView {
    * Absolute Git repository root checked by preflight.
    */
   root: string;
+
+  /**
+   * Actual repository-relative directory containing this wiki.
+   */
+  wikiDirectory: string;
 
   /**
    * Fixed mode for no-op lifecycle results.
@@ -376,6 +426,21 @@ export function getRepositoryRunSourceCheckpoint(
   };
 }
 
+function layoutFingerprint(
+  content: string,
+  state: Pick<RepositoryRunState, "wikiGoal" | "planningContext">,
+): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        content,
+        state.wikiGoal ?? "",
+        state.planningContext?.trim() ?? "",
+      ]),
+    )
+    .digest("hex");
+}
+
 /**
  * Starts a fresh durable run or reconstructs an interrupted run.
  *
@@ -399,20 +464,25 @@ export async function beginRepositoryRun(
   }
   const requestedLanguage =
     resolvedRequest.kind === "resolved" ? resolvedRequest.language : undefined;
+  const location = resolveRunWikiLocation(input);
+  await assertRepositoryWikiPathSafe(input.root, location.directory);
+  const wikiPaths = new RepositoryWikiPaths(location.directory);
 
   await ensureCodeModeRepoSetup(input.root, {
     createWorkflow: input.mode === "init",
+    wikiLocation: location,
   });
 
-  const persisted = await readRepositoryRunState(input.root);
+  const persisted = await readRepositoryRunState(input.root, wikiPaths);
   if (persisted) {
-    return resumeRepositoryRun(input, persisted);
+    return resumeRepositoryRun(input, persisted, location, wikiPaths);
   }
 
   const context = await createRunContext(
     input.root,
     "repository",
     input.language,
+    wikiPaths,
   );
   const language = context.language ?? "en";
   const languageChanged =
@@ -421,30 +491,40 @@ export async function beginRepositoryRun(
       getPrimaryLanguageSubtag(context.lastUpdate?.language);
   const ignore = await OpenWikiIgnore.load(input.root);
 
+  const preserveLayout = resolvePreserveLayout();
+  const claimsStore = new ClaimsStore(input.root, wikiPaths);
+  const previousPages =
+    input.mode === "init" &&
+    (preserveLayout ?? context.lastUpdate?.layoutFingerprint)
+      ? await claimsStore.discoverPages()
+      : undefined;
   const replacement =
     input.mode === "init"
-      ? await beginRepositoryWikiReplacement(input.root)
+      ? await beginRepositoryWikiReplacement(input.root, location)
       : undefined;
   let runStateWritten = false;
   let replacementCommitted = false;
 
   try {
-    const backend = createRepositoryBackend(input.root, ignore);
+    const backend = createRepositoryBackend(input.root, ignore, wikiPaths);
     const claimsRuntime = await prepareClaimsRuntime(
       input.mode,
       "repository",
       input.root,
       ignore,
       () => undefined,
-      { resumeInit: false },
+      { resumeInit: false, wikiPaths },
     );
     if (!claimsRuntime) {
       throw new Error("Repository Claims runtime was not prepared.");
     }
 
-    const claimsStore = new ClaimsStore(input.root);
     const initialPages = await claimsStore.discoverPages();
-    const source = await createRepositorySourceSnapshot(input.root, ignore);
+    const source = await createRepositorySourceSnapshot(
+      input.root,
+      ignore,
+      wikiPaths,
+    );
     if (
       input.mode === "update" &&
       context.lastUpdate?.gitHead &&
@@ -454,6 +534,7 @@ export async function beginRepositoryRun(
         input.root,
         initialPages,
         context.lastUpdate.gitHead,
+        wikiPaths,
       );
     }
     if (input.mode === "update") {
@@ -465,11 +546,12 @@ export async function beginRepositoryRun(
           sourceFingerprint: source.fingerprint,
           ...(source.gitHead ? { gitHead: source.gitHead } : {}),
         },
+        wikiPaths,
       );
     }
     const seededManifest =
       input.mode === "update"
-        ? await readRepositoryPageManifest(input.root)
+        ? await readRepositoryPageManifest(input.root, wikiPaths)
         : undefined;
     const hasCompleteBaselineCoverage =
       input.mode !== "update" ||
@@ -482,26 +564,40 @@ export async function beginRepositoryRun(
         input.root,
         ignore,
         input.language,
+        wikiPaths,
       );
       if (
         preflight.shouldSkip &&
         claimsRuntime.issueCount === 0 &&
         hasCompleteBaselineCoverage
       ) {
-        const source = await createRepositorySourceSnapshot(input.root, ignore);
+        const source = await createRepositorySourceSnapshot(
+          input.root,
+          ignore,
+          wikiPaths,
+        );
         await claimsRuntime.finalize(now().toISOString());
         const stableSource = await createRepositorySourceSnapshot(
           input.root,
           ignore,
+          wikiPaths,
         );
         if (stableSource.fingerprint === source.fingerprint) {
-          await replaceRepositoryPageManifest(input.root, initialPages, {
-            sourceFingerprint: source.fingerprint,
-            ...(source.gitHead ? { gitHead: source.gitHead } : {}),
-          });
+          await replaceRepositoryPageManifest(
+            input.root,
+            initialPages,
+            {
+              sourceFingerprint: source.fingerprint,
+              ...(source.gitHead ? { gitHead: source.gitHead } : {}),
+            },
+            undefined,
+            undefined,
+            wikiPaths,
+          );
           const publishedSource = await createRepositorySourceSnapshot(
             input.root,
             ignore,
+            wikiPaths,
           );
           if (publishedSource.fingerprint === source.fingerprint) {
             await writeLastUpdateMetadata(
@@ -511,11 +607,15 @@ export async function beginRepositoryRun(
               "repository",
               "complete",
               preflight.language,
+              undefined,
+              context.lastUpdate?.layoutFingerprint,
+              wikiPaths,
             );
             return {
               view: {
                 status: "noop",
                 root: input.root,
+                wikiDirectory: wikiPaths.directory,
                 mode: "update",
                 language,
                 updatePreflight: preflight,
@@ -529,11 +629,13 @@ export async function beginRepositoryRun(
     const beforeContentSnapshot = await createOpenWikiContentSnapshot(
       input.root,
       "repository",
+      wikiPaths,
     );
     const preparedWiki = await prepareWikiForAuthoring({
       backend,
       outputMode: "repository",
       conceptType: resolveConceptTypeLabel(language),
+      wikiPaths,
     });
     const requiredRewritePages =
       input.mode === "update" && languageChanged ? initialPages : [];
@@ -563,9 +665,24 @@ export async function beginRepositoryRun(
       preparedWiki: serializePreparedWikiState(preparedWiki),
     };
 
+    const unchanged =
+      context.lastUpdate?.status === "complete" &&
+      context.lastUpdate.layoutFingerprint ===
+        layoutFingerprint(source.contentFingerprint, state);
+    if (preserveLayout ?? unchanged) {
+      const paths = (previousPages ?? initialPages).filter(
+        (page) => !path.posix.basename(page).startsWith("_"),
+      );
+      if (paths.length > 0) {
+        if (!paths.includes(wikiPaths.quickstartPage))
+          paths.push(wikiPaths.quickstartPage);
+        state.pageLayout = { paths, forced: preserveLayout === true };
+      }
+    }
+
     // This is the durability point. For init, the existing replacement backup
     // remains recoverable until both state and interrupted metadata are durable.
-    await writeRepositoryRunState(input.root, state);
+    await writeRepositoryRunState(input.root, state, wikiPaths);
     runStateWritten = true;
     await writeLastUpdateMetadata(
       input.mode,
@@ -575,6 +692,8 @@ export async function beginRepositoryRun(
       "interrupted",
       language,
       context.lastUpdate?.gitHead ?? null,
+      undefined,
+      wikiPaths,
     );
 
     // Critical: do NOT hold the old init backup until finish. Once the run state
@@ -586,6 +705,8 @@ export async function beginRepositoryRun(
 
     const run: ActiveRepositoryRun = {
       root: input.root,
+      location,
+      wikiPaths,
       state,
       backend,
       ignore,
@@ -600,7 +721,7 @@ export async function beginRepositoryRun(
       // A rolled-back init must never leave resumable state for the discarded
       // replacement wiki. Remove the new state before restoring the old wiki.
       if (runStateWritten) {
-        await removeRepositoryRunState(input.root);
+        await removeRepositoryRunState(input.root, wikiPaths);
       }
       await replacement.rollback();
     }
@@ -613,14 +734,53 @@ export async function beginRepositoryRun(
 }
 
 /**
- * True when a backend result error indicates a file does not exist.
+ * Validates a prepared wiki location or creates the unchanged default location.
  *
- * Matches both the standard `"file_not_found"` error code used by some backends
- * and the human-readable `"Error: File '...' not found"` string returned by
- * DeepAgents' filesystem backends (see #765).
+ * @param input - Repository run input with an optional prepared location.
+ * @returns Contained physical location used throughout the active run.
  */
-function isNotFoundBackendError(error: string): boolean {
-  return error === "file_not_found" || error.includes("not found");
+function resolveRunWikiLocation(
+  input: BeginRepositoryRunInput,
+): RepositoryWikiLocation {
+  const directory = normalizeRepositoryWikiDirectory(
+    input.wikiLocation?.directory ?? DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  );
+  const root = resolveRepositoryWikiRoot(input.root, directory);
+  if (input.wikiLocation && path.resolve(input.wikiLocation.root) !== root) {
+    throw new RepositoryRunError(
+      "invalid_input",
+      "Prepared repository wiki location does not match its repository root and directory.",
+    );
+  }
+  return {
+    directory,
+    root,
+    source: input.wikiLocation?.source ?? "default",
+  };
+}
+
+/**
+ * Matches Node's `ENOENT` code where a filesystem backend places it: at the
+ * start of the message or right after the backend's own `'<path>':` prefix.
+ * Anchoring it there keeps a page whose name contains "enoent" from matching.
+ */
+const ENOENT_ERROR_PATTERN = /(?:^|:\s)ENOENT:/u;
+
+/**
+ * True when a backend result error indicates a file or directory does not exist.
+ *
+ * Matches:
+ * - Standard `"file_not_found"` error code used by some backends
+ * - Human-readable `"Error: File '...' not found"` string (see #765)
+ * - Filesystem backend ENOENT messages when a file or its parent directory is missing:
+ *   e.g. `"Error deleting '...': ENOENT: no such file or directory, lstat '...'"` (see #871)
+ */
+export function isNotFoundBackendError(error: string): boolean {
+  return (
+    error === "file_not_found" ||
+    error.includes("not found") ||
+    ENOENT_ERROR_PATTERN.test(error)
+  );
 }
 
 /**
@@ -628,11 +788,15 @@ function isNotFoundBackendError(error: string): boolean {
  *
  * @param input - Current begin request used to validate the durable owner.
  * @param state - Valid persisted repository run state.
+ * @param location - Physical repository wiki location resolved for this run.
+ * @param wikiPaths - Canonical actual-path policy for the resolved location.
  * @returns Reconstructed active run and host-facing resume view.
  */
 async function resumeRepositoryRun(
   input: BeginRepositoryRunInput,
   state: RepositoryRunState,
+  location: RepositoryWikiLocation,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<BeginRepositoryRunResult> {
   let activeState = state;
   if (state.mode !== input.mode) {
@@ -654,6 +818,7 @@ async function resumeRepositoryRun(
   const currentSource = await createRepositorySourceSnapshot(
     input.root,
     ignore,
+    wikiPaths,
   );
   const sourceChanged = currentSource.fingerprint !== state.sourceFingerprint;
   const resetSkippedPages =
@@ -691,6 +856,7 @@ async function resumeRepositoryRun(
       input.root,
       nextState,
       state.actor.producerActor,
+      wikiPaths,
     );
   }
   // A finish-time drift check already stores the replacement fingerprint, so
@@ -699,19 +865,27 @@ async function resumeRepositoryRun(
   if (!nextState.plan && input.planningContext) {
     nextState.planningContext = input.planningContext;
   }
+  if (
+    nextState.pageLayout &&
+    !nextState.pageLayout.forced &&
+    nextState.previousLastUpdate?.layoutFingerprint !==
+      layoutFingerprint(currentSource.contentFingerprint, nextState)
+  ) {
+    delete nextState.pageLayout;
+  }
   if (JSON.stringify(nextState) !== JSON.stringify(state)) {
-    await writeRepositoryRunState(input.root, nextState);
+    await writeRepositoryRunState(input.root, nextState, wikiPaths);
     activeState = nextState;
   }
 
-  const backend = createRepositoryBackend(input.root, ignore);
+  const backend = createRepositoryBackend(input.root, ignore, wikiPaths);
   const claimsRuntime = await prepareClaimsRuntime(
     activeState.mode,
     "repository",
     input.root,
     ignore,
     () => undefined,
-    { resumeInit: activeState.mode === "init" },
+    { resumeInit: activeState.mode === "init", wikiPaths },
   );
   if (!claimsRuntime) {
     throw new Error("Repository Claims runtime was not prepared.");
@@ -719,6 +893,8 @@ async function resumeRepositoryRun(
 
   const run: ActiveRepositoryRun = {
     root: input.root,
+    location,
+    wikiPaths,
     state: activeState,
     backend,
     ignore,
@@ -736,6 +912,7 @@ async function resumeRepositoryRun(
  * @param root - Absolute repository root.
  * @param state - Durable run state for the unchanged active source.
  * @param legacyCompletedBy - Producer used for legacy completed jobs.
+ * @param wikiPaths - Canonical actual-path policy for the active run.
  * @returns State with manifest-proven pending jobs promoted to complete.
  * @throws RepositoryRunError when a completed job cannot re-prove durable state.
  */
@@ -743,6 +920,7 @@ async function reconcileManifestPageJobs(
   root: string,
   state: RepositoryRunState,
   legacyCompletedBy: string,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<RepositoryRunState> {
   if (!state.plan) return state;
   const source = getRepositoryRunSourceCheckpoint(state);
@@ -753,6 +931,7 @@ async function reconcileManifestPageJobs(
       root,
       page.path,
       source,
+      wikiPaths,
     );
     if (page.status === "complete" && !current) {
       // Deterministic finish may rewrite a completed page and its sidecar before
@@ -765,6 +944,7 @@ async function reconcileManifestPageJobs(
         source,
         page.completedBy ?? legacyCompletedBy,
         state.runId,
+        wikiPaths,
       );
     }
     if (
@@ -778,6 +958,7 @@ async function reconcileManifestPageJobs(
         source,
         page.completedBy ?? legacyCompletedBy,
         state.runId,
+        wikiPaths,
       );
     }
     if (page.status === "pending" && current?.completedRunId === state.runId) {
@@ -806,11 +987,13 @@ async function reconcileManifestPageJobs(
  *
  * @param root - Absolute repository root.
  * @param ignore - Loaded repository read boundary.
+ * @param wikiPaths - Canonical actual-path policy for the active run.
  * @returns Confined backend for deterministic wiki mutations.
  */
 function createRepositoryBackend(
   root: string,
   ignore: OpenWikiIgnore,
+  wikiPaths: RepositoryWikiPaths,
 ): OpenWikiLocalShellBackend {
   return new OpenWikiLocalShellBackend({
     docsOnly: true,
@@ -820,6 +1003,7 @@ function createRepositoryBackend(
     rootDir: root,
     timeout: 120,
     virtualMode: true,
+    wikiPaths,
   });
 }
 
@@ -841,6 +1025,7 @@ async function toActiveBeginView(
           run.root,
           run.ignore,
           run.state.initialPages,
+          run.wikiPaths,
         )
       : [];
   const changedPaths = [
@@ -850,12 +1035,16 @@ async function toActiveBeginView(
     status: "active",
     runId: run.state.runId,
     root: run.root,
+    wikiDirectory: run.wikiPaths.directory,
     mode: run.state.mode,
     language: run.state.language,
     languageChanged: run.state.languageChanged,
     phase: run.state.phase,
     resumed,
     lastUpdate: run.state.previousLastUpdate,
+    ...(run.state.pageLayout
+      ? { lockedPagePaths: run.state.pageLayout.paths }
+      : {}),
     ...(run.state.wikiGoal ? { wikiGoal: run.state.wikiGoal } : {}),
     changedPaths,
     pageUpdateWindows,
@@ -871,14 +1060,16 @@ async function toActiveBeginView(
  * @param root - Absolute repository root.
  * @param ignore - Active repository read boundary.
  * @param pages - Factual pages present when the run began.
+ * @param wikiPaths - Canonical actual-path policy for the active run.
  * @returns Stable baseline cohorts with their visible changed paths.
  */
 async function getRepositoryPageUpdateWindows(
   root: string,
   ignore: OpenWikiIgnore,
   pages: readonly string[],
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<RepositoryPageUpdateWindow[]> {
-  const manifest = await readRepositoryPageManifest(root);
+  const manifest = await readRepositoryPageManifest(root, wikiPaths);
   const pagesByBaseline = new Map<string, string[]>();
   for (const page of pages) {
     const baseline = manifest.pages[page]?.gitHead ?? "";
@@ -890,6 +1081,8 @@ async function getRepositoryPageUpdateWindows(
   const windows: RepositoryPageUpdateWindow[] = [];
   const baselines = [...pagesByBaseline.keys()].sort(compareCodeUnits);
   for (const baseline of baselines) {
+    const fullReview =
+      baseline.length === 0 || !(await isReadableGitCommit(root, baseline));
     windows.push({
       ...(baseline ? { baseGitHead: baseline } : {}),
       pages: [...(pagesByBaseline.get(baseline) ?? [])].sort(compareCodeUnits),
@@ -897,8 +1090,12 @@ async function getRepositoryPageUpdateWindows(
         root,
         ignore,
         baseline || undefined,
+        wikiPaths,
       ),
-      fullReview: baseline.length === 0,
+      commits: fullReview
+        ? []
+        : await getRepositoryCommitContext(root, ignore, baseline, wikiPaths),
+      fullReview,
     });
   }
   return windows;
@@ -911,26 +1108,41 @@ async function getRepositoryPageUpdateWindows(
  * @param ignore - Active repository read boundary.
  * @param pages - Factual pages present when the run began.
  * @param source - Current source checkpoint to fast-forward to.
+ * @param wikiPaths - Canonical actual-path policy for the active run.
  */
 async function fastForwardUnchangedRepositoryPageCoverage(
   root: string,
   ignore: OpenWikiIgnore,
   pages: readonly string[],
   source: RepositorySourceCheckpoint,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<void> {
   if (!source.gitHead) return;
 
-  const manifest = await readRepositoryPageManifest(root);
+  const manifest = await readRepositoryPageManifest(root, wikiPaths);
+  // Pages usually share a baseline, and every Git lookup starts a process.
+  const unchangedByBaseline = new Map<string, boolean>();
   for (const page of [...pages].sort(compareCodeUnits)) {
     const entry = manifest.pages[page];
     if (!entry?.gitHead || entry.gitHead === source.gitHead) continue;
 
-    const changedPaths = await getRepositoryChangedPaths(
-      root,
-      ignore,
-      entry.gitHead,
-    );
-    if (changedPaths.length > 0) continue;
+    let unchanged = unchangedByBaseline.get(entry.gitHead);
+    if (unchanged === undefined) {
+      // An unreadable baseline (shallow clone, rewritten history) hides which
+      // paths changed, so the page keeps its checkpoint and gets reviewed.
+      unchanged =
+        (await isReadableGitCommit(root, entry.gitHead)) &&
+        (
+          await getRepositoryChangedPaths(
+            root,
+            ignore,
+            entry.gitHead,
+            wikiPaths,
+          )
+        ).length === 0;
+      unchangedByBaseline.set(entry.gitHead, unchanged);
+    }
+    if (!unchanged) continue;
 
     await recordRepositoryPageCompletion(
       root,
@@ -938,6 +1150,7 @@ async function fastForwardUnchangedRepositoryPageCoverage(
       source,
       entry.completedBy,
       entry.completedRunId,
+      wikiPaths,
     );
   }
 }
@@ -961,6 +1174,8 @@ export async function submitRepositoryPlan(
       input,
       run.claimsRuntime.issues,
       run.state.requiredRewritePages,
+      undefined,
+      run.wikiPaths,
     );
     if (!samePlanIgnoringJobIds(run.state.plan, proposed)) {
       throw new RepositoryRunError(
@@ -983,13 +1198,15 @@ export async function submitRepositoryPlan(
     input,
     run.claimsRuntime.issues,
     run.state.requiredRewritePages,
+    run.state.pageLayout?.paths,
+    run.wikiPaths,
   );
   const nextState: RepositoryRunState = {
     ...run.state,
     phase: "generating",
     plan,
   };
-  await writeRepositoryRunState(run.root, nextState);
+  await writeRepositoryRunState(run.root, nextState, run.wikiPaths);
   run.state = nextState;
   return { status: "accepted", totalPages: plan.pages.length };
 }
@@ -1017,6 +1234,7 @@ function samePlanIgnoringJobIds(
       }),
     ),
     deletePages: [...plan.deletePages],
+    deferredClaimPages: [...(plan.deferredClaimPages ?? [])],
   });
   return JSON.stringify(simplify(left)) === JSON.stringify(simplify(right));
 }
@@ -1154,7 +1372,9 @@ export async function captureRepositoryPageSnapshot(
     jobId: current.id,
     path: current.path,
     markdown,
-    claims: await new ClaimsStore(run.root).loadPage(current.path),
+    claims: await new ClaimsStore(run.root, run.wikiPaths).loadPage(
+      current.path,
+    ),
   };
 }
 
@@ -1170,7 +1390,7 @@ export async function restoreRepositoryPage(
 ): Promise<void> {
   await restoreRepositoryPageMarkdown(run, snapshot);
 
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   if (snapshot.claims) {
     await store.writePage(snapshot.path, snapshot.claims);
   } else {
@@ -1215,7 +1435,7 @@ export async function skipRepositoryPage(
       run.root,
       run.ignore,
       () => undefined,
-      { resumeInit: run.state.mode === "init" },
+      { resumeInit: run.state.mode === "init", wikiPaths: run.wikiPaths },
     );
     if (!claimsRuntime) {
       throw new Error("Repository Claims runtime was not restored.");
@@ -1230,6 +1450,8 @@ export async function skipRepositoryPage(
       "interrupted",
       run.state.language,
       run.state.baseGitHead ?? null,
+      undefined,
+      run.wikiPaths,
     );
 
     const nextState: RepositoryRunState = {
@@ -1243,11 +1465,17 @@ export async function skipRepositoryPage(
         ),
       },
     };
-    await writeRepositoryRunState(run.root, nextState);
+    await writeRepositoryRunState(run.root, nextState, run.wikiPaths);
     run.state = nextState;
   });
 }
 
+/**
+ * Restores one page's Markdown bytes without changing its Claims sidecar.
+ *
+ * @param run - Active run whose backend owns the page.
+ * @param snapshot - Exact pre-worker Markdown state to restore.
+ */
 async function restoreRepositoryPageMarkdown(
   run: ActiveRepositoryRun,
   snapshot: RepositoryPageSnapshot,
@@ -1365,7 +1593,12 @@ export async function submitRepositoryPage(
     }
 
     try {
-      await reconcilePageClaims(run.claimsRuntime.session, current.path, input);
+      await reconcilePageClaims(
+        run.claimsRuntime.session,
+        current.path,
+        input,
+        run.wikiPaths,
+      );
       // Persist the page's dirty Claim state before recording job completion.
       // Prove this page is durable before advancing the queue; the strict
       // whole-run proof waits until every PageJob is complete.
@@ -1374,11 +1607,12 @@ export async function submitRepositoryPage(
       // worker may be mid-edit on them, so projecting a verification stamp
       // into their front matter or rehashing their sidecar here would record
       // transient bytes. Their own submit (or finish) finalizes them.
-      const otherPendingPages = new Set(
-        latestPlan.pages
+      const otherPendingPages = new Set([
+        ...latestPlan.pages
           .filter(({ id, status }) => status === "pending" && id !== current.id)
           .map(({ path }) => path),
-      );
+        ...(latestPlan.deferredClaimPages ?? []),
+      ]);
       await run.claimsRuntime.finalize(run.state.startedAt, otherPendingPages);
       await assertPageClaimsDurable(run, current.path);
     } catch (error) {
@@ -1395,6 +1629,7 @@ export async function submitRepositoryPage(
       getRepositoryRunSourceCheckpoint(run.state),
       run.state.actor.producerActor,
       run.state.runId,
+      run.wikiPaths,
     );
 
     const nextPlan = {
@@ -1413,7 +1648,7 @@ export async function submitRepositoryPage(
       ...run.state,
       plan: nextPlan,
     };
-    await writeRepositoryRunState(run.root, nextState);
+    await writeRepositoryRunState(run.root, nextState, run.wikiPaths);
     run.state = nextState;
 
     return {
@@ -1437,7 +1672,7 @@ async function assertPageClaimsDurable(
   page: string,
   retryOperation: "submit_page" | "finish" = "submit_page",
 ): Promise<void> {
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   const persisted = await store.loadPage(page);
   if (!persisted) {
     throw new RepositoryRunError(
@@ -1540,7 +1775,7 @@ async function assertRepositoryClaimsDurable(
   run: ActiveRepositoryRun,
   excludedPages: ReadonlySet<string> = new Set(),
 ): Promise<void> {
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   const currentPages = new Set(await store.discoverPages());
   const sidecarPages = await store.discoverSidecarPages();
 
@@ -1646,11 +1881,20 @@ export async function finishRepositoryRun(
       "Every skipped OpenWiki page job requires its original page snapshot before finish.",
     );
   }
-  const skippedPages = new Set(skippedJobs.map(({ path }) => path));
-  const sourceChangedBeforeFinish = await hasRepositorySourceChanged(run);
+  const skippedPages = new Set([
+    ...skippedJobs.map(({ path }) => path),
+    ...(plan.deferredClaimPages ?? []),
+  ]);
+  const sourceBeforeFinish = await createRepositorySourceSnapshot(
+    run.root,
+    run.ignore,
+    run.wikiPaths,
+  );
+  const sourceChangedBeforeFinish =
+    sourceBeforeFinish.fingerprint !== run.state.sourceFingerprint;
   const producerActorsByPage = new Map<string, string>();
   for (const [page, entry] of Object.entries(
-    (await readRepositoryPageManifest(run.root)).pages,
+    (await readRepositoryPageManifest(run.root, run.wikiPaths)).pages,
   )) {
     if (entry.completedBy && entry.completedRunId === run.state.runId) {
       producerActorsByPage.set(page, entry.completedBy);
@@ -1688,8 +1932,13 @@ export async function finishRepositoryRun(
     at: run.state.startedAt,
     producerActor: run.state.actor.producerActor,
     producerActorsByPage,
-    claimSources: run.claimsRuntime.session.getEvidenceResourcesByPage(),
+    claimSources: new Map(
+      [...run.claimsRuntime.session.getEvidenceResourcesByPage()].filter(
+        ([page]) => !skippedPages.has(page),
+      ),
+    ),
     runOperation: captureFrontmatterReport,
+    wikiPaths: run.wikiPaths,
   });
 
   for (const snapshot of snapshots) {
@@ -1698,7 +1947,7 @@ export async function finishRepositoryRun(
 
   await run.claimsRuntime.finalize(run.state.startedAt, skippedPages);
   await assertRepositoryClaimsDurable(run, skippedPages);
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   const currentPages = await store.discoverPages();
   // Only pages this run actually regenerated (recorded above as
   // `producerActorsByPage`, keyed by `completedRunId === run.state.runId`)
@@ -1710,7 +1959,7 @@ export async function finishRepositoryRun(
   const regeneratedPages = new Set(producerActorsByPage.keys());
   const preserveSourcePages = new Set(
     currentPages
-      .map((page) => normalizeWikiPagePath(page))
+      .map((page) => normalizeWikiPagePath(page, run.wikiPaths))
       .filter((page) => !regeneratedPages.has(page) && !skippedPages.has(page)),
   );
   await replaceRepositoryPageManifest(
@@ -1719,9 +1968,13 @@ export async function finishRepositoryRun(
     getRepositoryRunSourceCheckpoint(run.state),
     skippedPages,
     preserveSourcePages,
+    run.wikiPaths,
   );
+  const finalSource = sourceChangedBeforeFinish
+    ? undefined
+    : await createRepositorySourceSnapshot(run.root, run.ignore, run.wikiPaths);
   const sourceChanged =
-    sourceChangedBeforeFinish || (await hasRepositorySourceChanged(run));
+    finalSource?.fingerprint !== run.state.sourceFingerprint;
   if (skippedPages.size > 0 || sourceChanged) {
     await writeLastUpdateMetadata(
       run.state.mode,
@@ -1731,6 +1984,8 @@ export async function finishRepositoryRun(
       "interrupted",
       run.state.language,
       run.state.baseGitHead ?? null,
+      undefined,
+      run.wikiPaths,
     );
   } else {
     await persistRunMetadataIfChanged(
@@ -1741,11 +1996,13 @@ export async function finishRepositoryRun(
       run.state.beforeContentSnapshot,
       "complete",
       run.state.language,
+      layoutFingerprint(finalSource.contentFingerprint, run.state),
+      run.wikiPaths,
     );
   }
 
   // Delete this LAST. If anything above fails, begin() can reconstruct and retry.
-  await removeRepositoryRunState(run.root);
+  await removeRepositoryRunState(run.root, run.wikiPaths);
 
   emitFrontmatterReportEvent(frontmatterReport, options.onEvent);
 
@@ -1784,19 +2041,6 @@ function emitFrontmatterReportEvent(
 }
 
 /**
- * Checks whether model-visible repository source changed after planning.
- *
- * @param run - Active run carrying the source fingerprint used by its plan.
- * @returns Whether the current repository differs from the planned source.
- */
-async function hasRepositorySourceChanged(
-  run: ActiveRepositoryRun,
-): Promise<boolean> {
-  const current = await createRepositorySourceSnapshot(run.root, run.ignore);
-  return current.fingerprint !== run.state.sourceFingerprint;
-}
-
-/**
  * Removes current-run pages abandoned by a superseded plan, never initial pages.
  *
  * @param run - Active replacement-plan run.
@@ -1808,7 +2052,7 @@ async function applyAbandonedGeneratedPageDeletions(
 ): Promise<void> {
   const initial = new Set(run.state.initialPages);
   const planned = new Set(plan.pages.map(({ path }) => path));
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   for (const page of await store.discoverPages()) {
     if (initial.has(page) || planned.has(page)) continue;
     const result = await run.backend.delete(page);
@@ -1852,7 +2096,7 @@ async function applyPlannedDeletions(
 async function reconcileDeletedClaimPages(
   run: ActiveRepositoryRun,
 ): Promise<void> {
-  const store = new ClaimsStore(run.root);
+  const store = new ClaimsStore(run.root, run.wikiPaths);
   const currentPages = new Set(await store.discoverPages());
   for (const page of await store.discoverSidecarPages()) {
     if (!currentPages.has(page)) {
