@@ -7,11 +7,19 @@ import { ChatAnthropic } from "@langchain/anthropic";
 import { ChatBedrockConverse } from "@langchain/aws";
 import { ChatGoogle } from "@langchain/google/node";
 import { SqliteSaver } from "@langchain/langgraph-checkpoint-sqlite";
-import { ChatOpenAI } from "@langchain/openai";
+import {
+  ChatOpenAI,
+  ChatOpenAICompletions,
+  type ChatOpenAIFields,
+} from "@langchain/openai";
 import { ChatOpenRouter } from "@langchain/openrouter";
 import type { BaseChatModel } from "@langchain/core/language_models/chat_models";
 import type { Event as ProtocolEvent } from "@langchain/protocol";
-import { createDeepAgent, createFilesystemMiddleware } from "deepagents";
+import {
+  createDeepAgent,
+  createFilesystemMiddleware,
+  type DeepAgent,
+} from "deepagents";
 import { createOpenWikiConnectorTools } from "../connectors/tools.js";
 import {
   DEBUG_ENV_KEYS,
@@ -29,6 +37,14 @@ import {
   openWikiLocalWikiDir,
 } from "../config/openwiki-home.js";
 import { requireResolvedLanguage } from "../platform/language.js";
+import {
+  resolveRepositoryWikiLocation,
+  type RepositoryWikiLocation,
+} from "../repository-wiki/config.js";
+import {
+  DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  RepositoryWikiPaths,
+} from "../repository-wiki/paths.js";
 import {
   resolveConceptTypeLabel,
   resolveIndexLabels,
@@ -95,6 +111,7 @@ import {
   getProviderModelOptions,
   FIREWORKS_BASE_URL_ENV_KEY,
   getProviderRegionEnvKeys,
+  MISTRAL_BASE_URL_ENV_KEY,
   getProviderSecretKeyEnvKey,
   getProvidersForKnownModelId,
   isModelIdForOtherProvider,
@@ -110,7 +127,10 @@ import {
   OPENAI_COMPATIBLE_STREAMING_ENV_KEY,
   OPENROUTER_API_KEY_ENV_KEY,
   OPENROUTER_BASE_URL,
+  OPENROUTER_BASE_URL_ENV_KEY,
   OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY,
+  OPENWIKI_MAX_INPUT_TOKENS_ENV_KEY,
+  OPENWIKI_MAX_PAGE_MODEL_CALLS_ENV_KEY,
   OPENWIKI_MODEL_ID_ENV_KEY,
   OPENWIKI_OPENROUTER_MAX_TOKENS_ENV_KEY,
   OPENWIKI_PROVIDER_ENV_KEY,
@@ -126,6 +146,7 @@ import {
   providerUsesStreaming,
   resolveConfiguredMaxOutputTokens,
   resolveConfiguredProvider,
+  resolveMaxInputTokens,
   resolveOpenAiCompatibleStreamMessages,
   resolveOpenAICompatibleEntraScope,
   resolveOpenRouterMaxTokens,
@@ -168,6 +189,14 @@ export async function runOpenWikiAgent(
   const outputMode = options.outputMode ?? "local-wiki";
   const runtimeCwd = options.outputMode ? cwd : openWikiLocalWikiDir;
   const runTimestamp = new Date().toISOString();
+  const wikiLocation =
+    outputMode === "repository"
+      ? (options.wikiLocation ??
+        (await resolveRepositoryWikiLocation(runtimeCwd)))
+      : undefined;
+  const wikiPaths = new RepositoryWikiPaths(
+    wikiLocation?.directory ?? DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  );
 
   emitDebug(options, `command=${command}`);
   emitDebug(options, `cwd=${runtimeCwd}`);
@@ -211,12 +240,14 @@ export async function runOpenWikiAgent(
           runNativeRepositoryGeneration({
             root: runtimeCwd,
             mode: command,
+            wikiLocation: requireRepositoryWikiLocation(wikiLocation),
             language: options.language,
             force: Boolean(options.userMessage?.trim()),
             planningContext: options.userMessage,
             modelId: config.modelId,
             model,
             pageConcurrency: config.pageConcurrency,
+            maxInputTokens: config.maxInputTokens,
             onEvent: options.onEvent,
           }),
         { errorClass: "agent_error" },
@@ -271,6 +302,7 @@ export async function runOpenWikiAgent(
       config.streamIdleTimeout,
       openWikiIgnore,
       runTimestamp,
+      wikiPaths,
     );
   } catch (error) {
     // Enrich the error for the CLI's debug/auth UI, then rethrow. The telemetry
@@ -300,6 +332,7 @@ async function resolveRunConfig(
   providerRetryAttempts: number;
   pageConcurrency: number;
   maxOutputTokens: number | undefined;
+  maxInputTokens: number | undefined;
   streamIdleTimeout: number | undefined;
 }> {
   try {
@@ -368,6 +401,8 @@ async function resolveRunConfig(
       options,
       `model.maxOutputTokens=${maxOutputTokens ?? "provider-default"}`,
     );
+    const maxInputTokens = resolveMaxInputTokens();
+    emitDebug(options, `model.maxInputTokens=${maxInputTokens ?? "default"}`);
     const streamIdleTimeout = resolveStreamIdleTimeoutForProvider(provider);
     emitDebug(
       options,
@@ -380,6 +415,7 @@ async function resolveRunConfig(
       providerRetryAttempts,
       pageConcurrency,
       maxOutputTokens,
+      maxInputTokens,
       streamIdleTimeout,
     };
   } catch (error) {
@@ -395,6 +431,10 @@ export type OpenWikiAgentOptions = {
   model: BaseChatModel;
   onEvent?: (event: OpenWikiRunEvent) => void;
   outputMode: OpenWikiOutputMode;
+  /**
+   * Prepared repository wiki location for repository chat.
+   */
+  wikiLocation?: RepositoryWikiLocation;
 };
 
 /**
@@ -409,7 +449,7 @@ export type OpenWikiAgentOptions = {
  */
 export async function createOpenWikiAgent(
   options: OpenWikiAgentOptions,
-): Promise<ReturnType<typeof createDeepAgent>> {
+): Promise<DeepAgent> {
   if (!path.isAbsolute(options.cwd)) {
     throw new Error("OpenWiki agent cwd must be an absolute path.");
   }
@@ -425,10 +465,19 @@ export async function createOpenWikiAgent(
     options.outputMode === "repository"
       ? await OpenWikiIgnore.load(options.cwd)
       : new OpenWikiIgnore([]);
+  const wikiLocation =
+    options.outputMode === "repository"
+      ? (options.wikiLocation ??
+        (await resolveRepositoryWikiLocation(options.cwd)))
+      : undefined;
+  const wikiPaths = new RepositoryWikiPaths(
+    wikiLocation?.directory ?? DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  );
   const context = await createRunContext(
     options.cwd,
     options.outputMode,
     options.language,
+    wikiPaths,
   );
   const checkpointer = await createCheckpointer(
     resolveCheckpointTarget(options.command),
@@ -440,6 +489,7 @@ export async function createOpenWikiAgent(
     context,
     openWikiIgnore,
     runTimestamp: new Date().toISOString(),
+    wikiPaths,
   });
 }
 
@@ -463,11 +513,16 @@ type OpenWikiAgentGraphOptions = OpenWikiAgentOptions & {
    * Single provenance time shared by generated and verified events.
    */
   runTimestamp: string;
+
+  /**
+   * Actual repository wiki path policy for backend and prompt behavior.
+   */
+  wikiPaths: RepositoryWikiPaths;
 };
 
 function createOpenWikiAgentGraph(
   options: OpenWikiAgentGraphOptions,
-): ReturnType<typeof createDeepAgent> {
+): DeepAgent {
   const wikiBackend = new OpenWikiLocalShellBackend({
     docsOnly: options.command !== "chat",
     openWikiIgnore: options.openWikiIgnore,
@@ -476,6 +531,7 @@ function createOpenWikiAgentGraph(
     rootDir: options.cwd,
     timeout: 120,
     virtualMode: true,
+    wikiPaths: options.wikiPaths,
   });
   const backend = createAgentBackend(wikiBackend);
   // An update inherits the wiki's persisted language unless --language requests a
@@ -557,6 +613,8 @@ function createOpenWikiAgentGraph(
               indexLabels,
               conceptType,
               options.runTimestamp,
+              undefined,
+              options.wikiPaths,
             ),
           ]),
     ],
@@ -568,6 +626,7 @@ function createOpenWikiAgentGraph(
       options.outputMode,
       options.context.language,
       options.openWikiIgnore,
+      options.wikiPaths,
     ),
   });
 }
@@ -583,11 +642,12 @@ async function runOpenWikiAgentCore(
   streamIdleTimeout: number | undefined,
   openWikiIgnore: OpenWikiIgnore,
   runTimestamp: string,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<OpenWikiRunResult> {
   const outputMode = options.outputMode ?? "local-wiki";
   const context = await inStage(
     "build",
-    () => createRunContext(cwd, outputMode, options.language),
+    () => createRunContext(cwd, outputMode, options.language, wikiPaths),
     { errorClass: "build_error", errorDetail: "run_context" },
   );
   emitDebug(options, "context=created");
@@ -596,7 +656,7 @@ async function runOpenWikiAgentCore(
       ? null
       : await inStage(
           "build",
-          () => createOpenWikiContentSnapshot(cwd, outputMode),
+          () => createOpenWikiContentSnapshot(cwd, outputMode, wikiPaths),
           { errorClass: "build_error", errorDetail: "snapshot" },
         );
   emitDebug(options, "openwiki.snapshot=created");
@@ -642,6 +702,7 @@ async function runOpenWikiAgentCore(
         context,
         openWikiIgnore,
         runTimestamp,
+        wikiPaths,
       }),
     { errorClass: "build_error", errorDetail: "agent" },
   );
@@ -651,7 +712,13 @@ async function runOpenWikiAgentCore(
     messages: [
       {
         role: "user",
-        content: createRunUserMessage(command, cwd, context, options),
+        content: createRunUserMessage(
+          command,
+          cwd,
+          context,
+          options,
+          wikiPaths,
+        ),
       },
     ],
   };
@@ -695,6 +762,7 @@ async function runOpenWikiAgentCore(
     outputMode,
     snapshotBefore: openWikiSnapshotBefore ?? undefined,
     language: context.language,
+    wikiPaths,
   });
 
   let unhandledChunkCount = 0;
@@ -734,6 +802,8 @@ async function runOpenWikiAgentCore(
         openWikiSnapshotBefore,
         "interrupted",
         context.language,
+        undefined,
+        wikiPaths,
       );
       emitDebug(
         options,
@@ -780,6 +850,8 @@ async function runOpenWikiAgentCore(
         openWikiSnapshotBefore,
         "complete",
         context.language,
+        undefined,
+        wikiPaths,
       );
     });
   } catch (error) {
@@ -792,6 +864,8 @@ async function runOpenWikiAgentCore(
         openWikiSnapshotBefore,
         "interrupted",
         context.language,
+        undefined,
+        wikiPaths,
       );
     } catch {
       emitDebug(options, "metadata=writeFailed");
@@ -830,6 +904,7 @@ function createRunUserMessage(
   cwd: string,
   context: Awaited<ReturnType<typeof createRunContext>>,
   options: OpenWikiRunOptions,
+  wikiPaths: RepositoryWikiPaths,
 ): string {
   if (options.isFollowup === true && options.userMessage?.trim()) {
     return options.userMessage.trim();
@@ -841,7 +916,23 @@ function createRunUserMessage(
     options.userMessage ?? null,
     options.outputMode ?? "local-wiki",
     cwd,
+    wikiPaths,
   );
+}
+
+/**
+ * Narrows a repository-only location after output-mode resolution.
+ *
+ * @param location - Location resolved for repository mode.
+ * @returns The required repository wiki location.
+ */
+function requireRepositoryWikiLocation(
+  location: RepositoryWikiLocation | undefined,
+): RepositoryWikiLocation {
+  if (!location) {
+    throw new Error("Repository execution requires a resolved wiki location.");
+  }
+  return location;
 }
 
 const checkpointPath = path.join(openWikiEnvDir, "openwiki.sqlite");
@@ -1115,6 +1206,95 @@ function warnOnProviderModelMismatch(
   process.stderr.write(`${message}\n`);
 }
 
+/** Adapt OpenAI-compatible Chat Completions before LangChain converts replies. */
+class OpenAICompatibleCompletions extends ChatOpenAICompletions {
+  /** Estimate streamed usage locally instead of fetching tokenizer data. */
+  override getNumTokens(
+    content: Parameters<ChatOpenAICompletions["getNumTokens"]>[0],
+  ): Promise<number> {
+    const text = extractContentText(content, new Set());
+    return Promise.resolve(Math.ceil(text.length / 4));
+  }
+
+  protected override _convertCompletionsMessageToBaseMessage(
+    ...[message, rawResponse]: Parameters<
+      ChatOpenAICompletions["_convertCompletionsMessageToBaseMessage"]
+    >
+  ) {
+    const needsAssistantRole =
+      (message.role === undefined || message.role === null) &&
+      Array.isArray(message.tool_calls) &&
+      message.tool_calls.length > 0;
+    return super._convertCompletionsMessageToBaseMessage(
+      needsAssistantRole ? { ...message, role: "assistant" } : message,
+      rawResponse,
+    );
+  }
+
+  protected override _convertCompletionsDeltaToBaseMessageChunk(
+    ...[delta, rawResponse, defaultRole]: Parameters<
+      ChatOpenAICompletions["_convertCompletionsDeltaToBaseMessageChunk"]
+    >
+  ) {
+    return super._convertCompletionsDeltaToBaseMessageChunk(
+      delta,
+      rawResponse,
+      defaultRole ?? "assistant",
+    );
+  }
+
+  private readonly streamRetries: number;
+
+  constructor(fields: ChatOpenAIFields) {
+    super(fields);
+    this.streamRetries = fields.maxRetries ?? 0;
+  }
+
+  /** Restart only aggregated calls: callers of stream() may already have consumed deltas. */
+  override async _generate(
+    ...[messages, options, runManager]: Parameters<
+      ChatOpenAICompletions["_generate"]
+    >
+  ) {
+    if (!this.streaming) return super._generate(messages, options, runManager);
+
+    const retries = options.maxRetries ?? this.streamRetries;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await super._generate(
+          messages,
+          attempt === 0 ? options : { ...options, maxRetries: 0 },
+          runManager,
+        );
+      } catch (error) {
+        if (options.signal?.aborted || !isInterruptedStream(error)) throw error;
+        if (attempt >= retries) {
+          throw new Error(
+            `OpenAI-compatible response stream interrupted after ${attempt + 1} ${attempt === 0 ? "attempt" : "attempts"}. Check the gateway connection and idle timeout.`,
+            { cause: error },
+          );
+        }
+        await scheduler.wait(Math.min(1000 * 2 ** attempt, 8000), {
+          signal: options.signal,
+        });
+      }
+    }
+  }
+}
+
+function isInterruptedStream(error: unknown): boolean {
+  if (!(error instanceof TypeError) || error.message !== "terminated")
+    return false;
+  const cause = error.cause;
+  return (
+    cause === undefined ||
+    (isRecord(cause) &&
+      (cause.code === "UND_ERR_BODY_TIMEOUT" ||
+        cause.code === "UND_ERR_SOCKET" ||
+        cause.code === "ECONNRESET"))
+  );
+}
+
 export function createModel(
   provider: OpenWikiProvider,
   modelId: string,
@@ -1122,6 +1302,17 @@ export function createModel(
   maxOutputTokens?: number,
   streamIdleTimeout?: number,
 ) {
+  if (provider === "mistral") {
+    if (!getProviderApiKey(provider)?.trim()) {
+      throw new Error("MISTRAL_API_KEY is required for the Mistral provider.");
+    }
+    if (process.env.OPENAI_CUSTOM_HEADERS?.trim()) {
+      throw new Error(
+        "Remove OPENAI_CUSTOM_HEADERS when using the Mistral provider.",
+      );
+    }
+  }
+
   const retryOptions = { maxRetries: providerRetryAttempts };
   const configuredMaxOutputTokens =
     maxOutputTokens ?? resolveConfiguredMaxOutputTokens(provider);
@@ -1211,6 +1402,12 @@ export function createModel(
       apiKey: getProviderApiKey(provider),
       ...(baseURL ? { anthropicApiUrl: baseURL } : {}),
       ...(maxTokens !== undefined ? { maxTokens } : {}),
+      // The Anthropic SDK rejects non-streaming requests whose max_tokens
+      // implies more than 10 minutes (above ~21,333 tokens) before sending
+      // them, which caps OPENWIKI_MAX_OUTPUT_TOKENS well below the models'
+      // real output limits (issue #1046). Streaming has no such guard, and
+      // ChatAnthropic still returns one aggregated message from `.invoke()`.
+      streaming: true,
       ...retryOptions,
     });
   }
@@ -1260,7 +1457,7 @@ export function createModel(
 
     return new ChatOpenRouter({
       apiKey: process.env[OPENROUTER_API_KEY_ENV_KEY],
-      baseURL: OPENROUTER_BASE_URL,
+      baseURL: resolveProviderBaseUrl(provider),
       model: modelId,
       ...(effectiveMaxTokens !== undefined
         ? { maxTokens: effectiveMaxTokens }
@@ -1310,7 +1507,7 @@ export function createModel(
     });
   }
 
-  return new ChatOpenAI({
+  const fields: ChatOpenAIFields = {
     apiKey: providerUsesEntraId(provider)
       ? createEntraTokenProvider(baseURL, resolveOpenAICompatibleEntraScope())
       : getProviderApiKey(provider),
@@ -1331,6 +1528,12 @@ export function createModel(
     // the key, because LangChain turns it into `disableStreaming`.
     ...(providerUsesStreaming(provider) ? { streaming: true } : {}),
     ...retryOptions,
+  };
+  return new ChatOpenAI({
+    ...fields,
+    ...(provider === "openai-compatible" && !chatOpenAiUsesResponsesApi
+      ? { completions: new OpenAICompatibleCompletions(fields) }
+      : {}),
   });
 }
 
@@ -1576,6 +1779,9 @@ function createGeminiEnterpriseModel(
               }),
           ),
         ...(maxTokens !== undefined ? { maxTokens } : {}),
+        // Same non-streaming max_tokens guard as the direct Anthropic provider
+        // (AnthropicVertex shares the SDK's Messages resource); see #1046.
+        streaming: true,
         ...retryOptions,
       });
     }
@@ -2543,7 +2749,9 @@ function isOpenRouterFetchInput(input: Parameters<typeof fetch>[0]): boolean {
 
   return (
     url !== null &&
-    url.startsWith(OPENROUTER_BASE_URL) &&
+    url.startsWith(
+      resolveProviderBaseUrl("openrouter") ?? OPENROUTER_BASE_URL,
+    ) &&
     url.includes("/chat/completions")
   );
 }
@@ -2744,9 +2952,11 @@ export function formatEnvironmentDebugValue(
     key === BASETEN_BASE_URL_ENV_KEY ||
     key === COPILOT_BASE_URL_ENV_KEY ||
     key === FIREWORKS_BASE_URL_ENV_KEY ||
+    key === MISTRAL_BASE_URL_ENV_KEY ||
     key === NVIDIA_BASE_URL_ENV_KEY ||
     key === OPENAI_BASE_URL_ENV_KEY ||
-    key === OPENAI_COMPATIBLE_BASE_URL_ENV_KEY
+    key === OPENAI_COMPATIBLE_BASE_URL_ENV_KEY ||
+    key === OPENROUTER_BASE_URL_ENV_KEY
   ) {
     return formatUrlDebugValue(value);
   }
@@ -2764,6 +2974,8 @@ export function formatEnvironmentDebugValue(
     key === OPENWIKI_MODEL_ID_ENV_KEY ||
     key === OPENWIKI_PROVIDER_ENV_KEY ||
     key === OPENWIKI_MAX_OUTPUT_TOKENS_ENV_KEY ||
+    key === OPENWIKI_MAX_INPUT_TOKENS_ENV_KEY ||
+    key === OPENWIKI_MAX_PAGE_MODEL_CALLS_ENV_KEY ||
     key === OPENWIKI_STREAM_IDLE_TIMEOUT_ENV_KEY ||
     key === OPENWIKI_PROVIDER_RETRY_ATTEMPTS_ENV_KEY ||
     key === OPENWIKI_OPENROUTER_MAX_TOKENS_ENV_KEY ||

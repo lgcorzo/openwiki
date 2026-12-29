@@ -9,10 +9,9 @@ import { lstat, open, readdir, readFile, readlink } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
-  OPEN_WIKI_DIR,
-  PAGE_MANIFEST_PATH,
-  UPDATE_METADATA_PATH,
-} from "../config/constants.js";
+  DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+  RepositoryWikiPaths,
+} from "../repository-wiki/paths.js";
 import { writeTextAtomic } from "../integrations/install/atomic-file.js";
 import {
   isExpectedSnapshotRaceError,
@@ -22,10 +21,7 @@ import {
   getPrimaryLanguageSubtag,
   requireResolvedLanguage,
 } from "../platform/language.js";
-import {
-  readOpenWikiOnboardingConfig,
-  readRepositoryWikiInstructions,
-} from "../setup/onboarding.js";
+import { readOpenWikiOnboardingConfig } from "../setup/onboarding.js";
 import { OPENWIKI_IGNORE_FILE, OpenWikiIgnore } from "./openwiki-ignore.js";
 import type {
   OpenWikiCommand,
@@ -37,7 +33,11 @@ import type {
 } from "./types.js";
 const execFileAsync = promisify(execFile);
 const LOCAL_WIKI_METADATA_PATH = ".last-update.json";
+const REPOSITORY_PAGE_MANIFEST_BASENAME = ".page-manifest.json";
 const REPOSITORY_RUN_STATE_BASENAME = ".run.json";
+const DEFAULT_AGENT_WIKI_PATHS = new RepositoryWikiPaths(
+  DEFAULT_REPOSITORY_WIKI_DIRECTORY,
+);
 
 export type OpenWikiContentSnapshot = string;
 
@@ -63,13 +63,20 @@ export type UpdateNoopStatus =
 
 /**
  * Builds the persisted per-run context used by the prompt.
+ *
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param outputMode - Current output target.
+ * @param language - Optional requested documentation language.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Persisted language, metadata, and wiki instructions context.
  */
 export async function createRunContext(
   cwd: string,
   outputMode: OpenWikiOutputMode = "repository",
   language?: string | null,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<RunContext> {
-  const lastUpdate = await readLastUpdate(cwd, outputMode);
+  const lastUpdate = await readLastUpdate(cwd, outputMode, wikiPaths);
   // A validated flag wins; otherwise inherit the wiki's persisted language so an
   // update without --language keeps the existing wiki consistent instead of
   // producing a mix of the old and new language. An unrecognized value never
@@ -80,7 +87,7 @@ export async function createRunContext(
   // concrete value.
   const effectiveLanguage = requestedLanguage ?? lastUpdate?.language ?? "en";
   const languageContext = { language: effectiveLanguage };
-  const wikiGoal = await readRunWikiGoal(cwd, outputMode);
+  const wikiGoal = await readRunWikiGoal(cwd, outputMode, wikiPaths);
 
   return {
     lastUpdate,
@@ -89,12 +96,32 @@ export async function createRunContext(
   };
 }
 
+/**
+ * Reads repository instructions or the personal-wiki onboarding goal.
+ *
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param outputMode - Current output target.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Trimmed wiki goal when one exists.
+ */
 async function readRunWikiGoal(
   cwd: string,
   outputMode: OpenWikiOutputMode,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<string | undefined> {
   if (outputMode === "repository") {
-    return readRepositoryWikiInstructions(cwd);
+    try {
+      const content = (
+        await readFile(
+          path.join(cwd, wikiPaths.instructionsPage.slice(1)),
+          "utf8",
+        )
+      ).trim();
+      return content.length > 0 ? content : undefined;
+    } catch (error) {
+      if (isFileNotFoundError(error)) return undefined;
+      throw error;
+    }
   }
 
   return (await readOpenWikiOnboardingConfig()).wikiGoal;
@@ -107,21 +134,23 @@ async function readRunWikiGoal(
  * language is meaningful even on a clean tree, because the translation pass
  * must run before the update agent.
  *
- * Working-tree and committed changes that only touch `openwiki/` or paths
- * excluded by `openWikiIgnore` do not count as meaningful, so an ignored path
- * changing on its own never forces a rebuild.
+ * Working-tree and committed changes that only touch the configured repository
+ * wiki or paths excluded by `openWikiIgnore` do not count as meaningful, so an
+ * ignored path changing on its own never forces a rebuild.
  *
  * @param cwd - Absolute repository root.
  * @param openWikiIgnore - Active repository read boundary.
  * @param requestedLanguage - Optional output language requested for this run.
+ * @param wikiPaths - Actual repository wiki path policy.
  * @returns Skip decision and diagnostic reason.
  */
 export async function getUpdateNoopStatus(
   cwd: string,
   openWikiIgnore = new OpenWikiIgnore([]),
   requestedLanguage?: string | null,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<UpdateNoopStatus> {
-  const lastUpdate = await readLastUpdate(cwd, "repository");
+  const lastUpdate = await readLastUpdate(cwd, "repository", wikiPaths);
 
   if (!lastUpdate?.gitHead) {
     return { shouldSkip: false, reason: "missing previous update git head" };
@@ -155,7 +184,7 @@ export async function getUpdateNoopStatus(
     .split("\n")
     .map((line) => line.trimEnd())
     .filter(Boolean)
-    .filter((line) => !isUpdateMetadataStatusLine(line))
+    .filter((line) => !isUpdateMetadataStatusLine(line, wikiPaths))
     .filter((line) => !lineReferencesIgnoredPath(line, openWikiIgnore));
 
   if (meaningfulStatus.length > 0) {
@@ -172,7 +201,8 @@ export async function getUpdateNoopStatus(
       committedPaths.length === 0 ||
       committedPaths.some(
         (changedPath) =>
-          !isOpenWikiPath(changedPath) && !openWikiIgnore.ignores(changedPath),
+          !isOpenWikiPath(changedPath, wikiPaths) &&
+          !openWikiIgnore.ignores(changedPath),
       )
     ) {
       return { shouldSkip: false, reason: "git head changed" };
@@ -197,6 +227,16 @@ export function shouldCheckUpdateNoop(options: OpenWikiRunOptions): boolean {
  * no-op check knows the wiki may be partial and does not skip the retry.
  * A `null` override deliberately omits the checkpoint when no successful
  * repository baseline exists.
+ *
+ * @param command - Repository generation command that produced the metadata.
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param modelId - Stable model identity for the run.
+ * @param outputMode - Current output target.
+ * @param status - Whether the run completed or was interrupted.
+ * @param language - Optional persisted documentation language.
+ * @param gitHeadOverride - Optional explicit repository checkpoint.
+ * @param layoutFingerprint - Optional fingerprint of the planned page layout.
+ * @param wikiPaths - Actual repository wiki path policy.
  */
 export async function writeLastUpdateMetadata(
   command: OpenWikiCommand,
@@ -206,8 +246,10 @@ export async function writeLastUpdateMetadata(
   status: UpdateRunStatus = "complete",
   language?: string,
   gitHeadOverride?: string | null,
+  layoutFingerprint?: string,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<void> {
-  const metadataFile = getMetadataFilePath(cwd, outputMode);
+  const metadataFile = getMetadataFilePath(cwd, outputMode, wikiPaths);
   const gitHead =
     outputMode !== "repository"
       ? undefined
@@ -220,6 +262,7 @@ export async function writeLastUpdateMetadata(
     gitHead,
     model: modelId,
     status,
+    ...(layoutFingerprint ? { layoutFingerprint } : {}),
     ...(language ? { language } : {}),
   };
 
@@ -233,6 +276,17 @@ export async function writeLastUpdateMetadata(
  * OpenWiki ran). A completed run also clears any previous interrupted status
  * so the update no-op check can skip again. Returns whether metadata was
  * written (always true for non-chat runs).
+ *
+ * @param command - Command whose run metadata is being persisted.
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param modelId - Stable model identity for the run.
+ * @param outputMode - Current output target.
+ * @param snapshotBefore - Content snapshot captured before the run.
+ * @param status - Whether the run completed or was interrupted.
+ * @param language - Optional persisted documentation language.
+ * @param layoutFingerprint - Optional fingerprint of the planned page layout.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Whether metadata was written.
  */
 export async function persistRunMetadataIfChanged(
   command: OpenWikiCommand,
@@ -242,6 +296,8 @@ export async function persistRunMetadataIfChanged(
   snapshotBefore: OpenWikiContentSnapshot | null,
   status: UpdateRunStatus = "complete",
   language?: string,
+  layoutFingerprint?: string,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<boolean> {
   if (command === "chat" || snapshotBefore === null) {
     return false;
@@ -254,6 +310,9 @@ export async function persistRunMetadataIfChanged(
     outputMode,
     status,
     language,
+    undefined,
+    layoutFingerprint,
+    wikiPaths,
   );
 
   return true;
@@ -261,12 +320,18 @@ export async function persistRunMetadataIfChanged(
 
 /**
  * Hashes OpenWiki content, excluding run metadata, to detect real documentation changes.
+ *
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param outputMode - Current output target.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Stable content digest.
  */
 export async function createOpenWikiContentSnapshot(
   cwd: string,
   outputMode: OpenWikiOutputMode = "repository",
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<OpenWikiContentSnapshot> {
-  const openWikiDir = getWikiContentRoot(cwd, outputMode);
+  const openWikiDir = getWikiContentRoot(cwd, outputMode, wikiPaths);
   const hash = createHash("sha256");
 
   await addDirectoryToSnapshot(hash, openWikiDir, "");
@@ -298,6 +363,9 @@ export interface RepositorySourceSnapshot {
    */
   fingerprint: string;
 
+  /** Source content independent of Git HEAD and staging, for layout reuse. */
+  contentFingerprint: string;
+
   /**
    * Git commit observed by the fingerprint operation.
    *
@@ -314,11 +382,13 @@ export interface RepositorySourceSnapshot {
  *
  * @param cwd - Absolute Git repository root.
  * @param openWikiIgnore - Ignore rules loaded for this run.
+ * @param wikiPaths - Actual repository wiki path policy.
  * @returns Paired source fingerprint and Git HEAD.
  */
 export async function createRepositorySourceSnapshot(
   cwd: string,
   openWikiIgnore: OpenWikiIgnore,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<RepositorySourceSnapshot> {
   if (!path.isAbsolute(cwd)) {
     throw new Error("Repository source fingerprint requires an absolute root.");
@@ -355,11 +425,13 @@ export async function createRepositorySourceSnapshot(
   }
 
   const visiblePaths = [...candidatePaths]
-    .filter((candidate) => isFingerprintSourcePath(candidate, openWikiIgnore))
+    .filter((candidate) =>
+      isFingerprintSourcePath(candidate, openWikiIgnore, wikiPaths),
+    )
     .sort(compareFingerprintStrings);
   const statusEntries = parseFingerprintStatus(statusOutput)
     .filter(({ path: candidate }) =>
-      isFingerprintSourcePath(candidate, openWikiIgnore),
+      isFingerprintSourcePath(candidate, openWikiIgnore, wikiPaths),
     )
     .sort((left, right) =>
       compareFingerprintStrings(
@@ -375,9 +447,14 @@ export async function createRepositorySourceSnapshot(
     updateFingerprintField(hash, "status-code", entry.code);
     updateFingerprintField(hash, "status-path", entry.path);
   }
+  const content = createHash("sha256");
+  const addField = (label: string, value: string | Buffer) => {
+    updateFingerprintField(hash, label, value);
+    updateFingerprintField(content, label, value);
+  };
   for (const sourcePath of visiblePaths) {
     await updateFingerprintSourceEntry(
-      hash,
+      addField,
       cwd,
       sourcePath,
       trackedPaths.has(sourcePath),
@@ -387,6 +464,7 @@ export async function createRepositorySourceSnapshot(
   const fingerprint = `sha256:${hash.digest("hex")}`;
   return {
     fingerprint,
+    contentFingerprint: content.digest("hex"),
     ...(head.startsWith("unborn:") ? {} : { gitHead: head }),
   };
 }
@@ -396,13 +474,15 @@ export async function createRepositorySourceSnapshot(
  *
  * @param cwd - Absolute Git repository root.
  * @param openWikiIgnore - Ignore rules loaded for this run.
+ * @param wikiPaths - Actual repository wiki path policy.
  * @returns A versioned `sha256:` fingerprint.
  */
 export async function createRepositorySourceFingerprint(
   cwd: string,
   openWikiIgnore: OpenWikiIgnore,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<string> {
-  return (await createRepositorySourceSnapshot(cwd, openWikiIgnore))
+  return (await createRepositorySourceSnapshot(cwd, openWikiIgnore, wikiPaths))
     .fingerprint;
 }
 
@@ -499,10 +579,13 @@ function assertFingerprintGitPath(value: string): string {
 function isFingerprintSourcePath(
   candidate: string,
   openWikiIgnore: OpenWikiIgnore,
+  wikiPaths: RepositoryWikiPaths,
 ): boolean {
   if (candidate === OPENWIKI_IGNORE_FILE) return true;
   if (candidate === ".git" || candidate.startsWith(".git/")) return false;
-  return !isOpenWikiPath(candidate) && !openWikiIgnore.ignores(candidate);
+  return (
+    !isOpenWikiPath(candidate, wikiPaths) && !openWikiIgnore.ignores(candidate)
+  );
 }
 
 /**
@@ -522,7 +605,7 @@ async function fingerprintEntryExists(filePath: string): Promise<boolean> {
  * Adds one source entry's path, kind, mode, and raw content to the hash.
  */
 async function updateFingerprintSourceEntry(
-  hash: ReturnType<typeof createHash>,
+  addField: (label: string, value: string | Buffer) => void,
   cwd: string,
   sourcePath: string,
   tracked: boolean,
@@ -535,14 +618,14 @@ async function updateFingerprintSourceEntry(
     );
   }
 
-  updateFingerprintField(hash, "path", sourcePath);
+  addField("path", sourcePath);
 
   let stats: BigIntStats;
   try {
     stats = await lstat(absolutePath, { bigint: true });
   } catch (error) {
     if (tracked && isFileNotFoundError(error)) {
-      updateFingerprintField(hash, "kind", "tracked-missing");
+      addField("kind", "tracked-missing");
       return;
     }
     throw new Error(`Unable to inspect source path ${sourcePath}.`, {
@@ -556,31 +639,23 @@ async function updateFingerprintSourceEntry(
       sourcePath,
       stats,
     );
-    updateFingerprintField(hash, "executable", file.executable ? "yes" : "no");
-    updateFingerprintField(hash, "kind", "file");
-    updateFingerprintField(hash, "bytes", file.bytes);
+    addField("executable", file.executable ? "yes" : "no");
+    addField("kind", "file");
+    addField("bytes", file.bytes);
     return;
   }
 
-  updateFingerprintField(
-    hash,
-    "executable",
-    (stats.mode & 0o111n) !== 0n ? "yes" : "no",
-  );
+  addField("executable", (stats.mode & 0o111n) !== 0n ? "yes" : "no");
   if (stats.isSymbolicLink()) {
-    updateFingerprintField(hash, "kind", "symlink");
-    updateFingerprintField(
-      hash,
-      "target",
-      await readlink(absolutePath, { encoding: "buffer" }),
-    );
+    addField("kind", "symlink");
+    addField("target", await readlink(absolutePath, { encoding: "buffer" }));
     return;
   }
   if (stats.isDirectory()) {
     // A tracked gitlink is represented by its repository path, HEAD/index
     // status, and directory kind. Normal untracked directories are expanded by
     // git ls-files --others into their contained files.
-    updateFingerprintField(hash, "kind", "directory");
+    addField("kind", "directory");
     return;
   }
   throw new Error(`Unsupported source entry type at ${sourcePath}.`);
@@ -700,8 +775,9 @@ function compareFingerprintStrings(left: string, right: string): number {
 async function readLastUpdate(
   cwd: string,
   outputMode: OpenWikiOutputMode,
+  wikiPaths: RepositoryWikiPaths,
 ): Promise<UpdateMetadata | null> {
-  const metadataFile = getMetadataFilePath(cwd, outputMode);
+  const metadataFile = getMetadataFilePath(cwd, outputMode, wikiPaths);
 
   try {
     const rawMetadata = await readFile(metadataFile, "utf8");
@@ -720,6 +796,9 @@ async function readLastUpdate(
             ? parsedMetadata.gitHead
             : undefined,
         model: parsedMetadata.model,
+        ...(typeof parsedMetadata.layoutFingerprint === "string"
+          ? { layoutFingerprint: parsedMetadata.layoutFingerprint }
+          : {}),
         // Metadata written before the status field existed is treated as
         // complete so upgrades do not force a spurious re-run.
         status:
@@ -794,20 +873,40 @@ async function addDirectoryToSnapshot(
   }
 }
 
+/**
+ * Resolves the content tree included in a documentation snapshot.
+ *
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param outputMode - Current output target.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Absolute content root.
+ */
 function getWikiContentRoot(
   cwd: string,
   outputMode: OpenWikiOutputMode,
+  wikiPaths: RepositoryWikiPaths,
 ): string {
-  return outputMode === "local-wiki" ? cwd : path.join(cwd, OPEN_WIKI_DIR);
+  return outputMode === "local-wiki"
+    ? cwd
+    : path.join(cwd, wikiPaths.directory);
 }
 
+/**
+ * Resolves the run-metadata file for the selected output layout.
+ *
+ * @param cwd - Absolute repository or local-wiki root.
+ * @param outputMode - Current output target.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Absolute `.last-update.json` path.
+ */
 function getMetadataFilePath(
   cwd: string,
   outputMode: OpenWikiOutputMode,
+  wikiPaths: RepositoryWikiPaths,
 ): string {
   return outputMode === "local-wiki"
     ? path.join(cwd, LOCAL_WIKI_METADATA_PATH)
-    : path.join(cwd, UPDATE_METADATA_PATH);
+    : path.join(cwd, wikiPaths.directory, LOCAL_WIKI_METADATA_PATH);
 }
 
 /**
@@ -815,7 +914,6 @@ function getMetadataFilePath(
  */
 function isIgnoredSnapshotPath(relativePath: string): boolean {
   return (
-    relativePath === path.basename(UPDATE_METADATA_PATH) ||
     relativePath === LOCAL_WIKI_METADATA_PATH ||
     relativePath === REPOSITORY_RUN_STATE_BASENAME
   );
@@ -836,10 +934,29 @@ async function readSnapshotFile(filePath: string): Promise<Buffer | null> {
   }
 }
 
-async function getGitHead(cwd: string): Promise<string | undefined> {
-  const head = await runGit(cwd, ["rev-parse", "HEAD"]);
+/**
+ * Matches a full SHA-1 (40) or SHA-256 (64) Git object id.
+ */
+const GIT_OBJECT_ID_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u;
 
-  return head.length > 0 ? head : undefined;
+/**
+ * Returns the current commit id, or undefined when HEAD does not name a commit
+ * (for example a repository with no commits yet) or Git cannot be read.
+ */
+async function getGitHead(cwd: string): Promise<string | undefined> {
+  // `runGit` merges stderr into its result, so a failed lookup would surface
+  // git's error text as the "commit id". `--verify --quiet` prints nothing and
+  // exits non-zero when HEAD is unborn; the id check rejects anything else.
+  const [head] = await runGitLines(cwd, [
+    "rev-parse",
+    "--verify",
+    "--quiet",
+    "HEAD",
+  ]);
+
+  return head !== undefined && GIT_OBJECT_ID_PATTERN.test(head)
+    ? head
+    : undefined;
 }
 
 /**
@@ -877,11 +994,24 @@ async function runGit(cwd: string, args: string[]): Promise<string> {
  */
 const GIT_STATUS_LINE_PATTERN = /^[ !?ACDMRTU]{1,2} (.+)$/u;
 
-function isUpdateMetadataStatusLine(line: string): boolean {
+/**
+ * Determines whether one Git status line names generated lifecycle metadata.
+ *
+ * @param line - One short-status output line.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Whether the line can be ignored for update no-op detection.
+ */
+function isUpdateMetadataStatusLine(
+  line: string,
+  wikiPaths: RepositoryWikiPaths,
+): boolean {
   const statusPath = (GIT_STATUS_LINE_PATTERN.exec(line)?.[1] ?? line).trim();
   const normalizedPath = statusPath.replace(/\\/gu, "/");
 
-  return [PAGE_MANIFEST_PATH, UPDATE_METADATA_PATH].some(
+  return [
+    `${wikiPaths.directory}/${REPOSITORY_PAGE_MANIFEST_BASENAME}`,
+    `${wikiPaths.directory}/${LOCAL_WIKI_METADATA_PATH}`,
+  ].some(
     (metadataPath) =>
       normalizedPath === metadataPath ||
       normalizedPath.endsWith(` -> ${metadataPath}`),
@@ -889,15 +1019,52 @@ function isUpdateMetadataStatusLine(line: string): boolean {
 }
 
 /**
+ * Returns whether a recorded baseline names a commit this clone can read.
+ *
+ * A shallow clone or rewritten history can leave a page's recorded baseline
+ * missing, and a missing baseline makes its changed paths unknowable. Callers
+ * that make lifecycle decisions from changed paths must check this first,
+ * because `getRepositoryChangedPaths` treats unreadable history as "no paths".
+ *
+ * @param cwd - Repository root.
+ * @param gitHead - Recorded baseline commit id.
+ * @returns True only for a full commit id whose commit object is present.
+ */
+export async function isReadableGitCommit(
+  cwd: string,
+  gitHead: string,
+): Promise<boolean> {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(gitHead)) return false;
+
+  try {
+    await execFileAsync(
+      "git",
+      ["--no-pager", "cat-file", "-e", `${gitHead}^{commit}`],
+      { cwd, maxBuffer: 1024 * 1024 },
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Returns best-effort repository-relative paths for planner context.
  *
  * Unlike the source fingerprint, history lookup failures intentionally produce
  * an empty list and do not weaken lifecycle correctness.
+ *
+ * @param cwd - Absolute Git repository root.
+ * @param openWikiIgnore - Ignore rules loaded for this run.
+ * @param baseGitHead - Optional historical baseline for committed changes.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Visible repository paths that changed after the baseline.
  */
 export async function getRepositoryChangedPaths(
   cwd: string,
   openWikiIgnore: OpenWikiIgnore,
   baseGitHead?: string,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
 ): Promise<string[]> {
   const paths = new Set<string>();
 
@@ -931,9 +1098,131 @@ export async function getRepositoryChangedPaths(
 
   return [...paths]
     .filter(Boolean)
-    .filter((candidate) => !isOpenWikiPath(candidate))
+    .filter((candidate) => !isOpenWikiPath(candidate, wikiPaths))
     .filter((candidate) => !openWikiIgnore.ignores(candidate))
     .sort(compareFingerprintStrings);
+}
+
+/**
+ * One commit message offered to the update planner as a hint.
+ */
+export interface RepositoryCommitContext {
+  /**
+   * Full commit object name.
+   */
+  sha: string;
+
+  /**
+   * Single-line subject, truncated.
+   */
+  subject: string;
+
+  /**
+   * Message body, truncated; empty when the commit has none.
+   */
+  body: string;
+}
+
+const COMMIT_CONTEXT_MAX_COMMITS = 20;
+const COMMIT_CONTEXT_MAX_SUBJECT_CHARS = 200;
+const COMMIT_CONTEXT_MAX_BODY_CHARS = 400;
+const COMMIT_CONTEXT_MAX_TOTAL_CHARS = 6000;
+
+/**
+ * Returns the newest commit messages after a baseline for planner context.
+ *
+ * The list is empty without a baseline, while `.openwikiignore` is active
+ * (messages can describe ignored paths), or when the history lookup fails.
+ *
+ * @param cwd - Absolute repository root.
+ * @param openWikiIgnore - Active repository read boundary.
+ * @param baseGitHead - Readable baseline commit, if any.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns At most 20 commits, newest first, within a fixed character budget.
+ */
+export async function getRepositoryCommitContext(
+  cwd: string,
+  openWikiIgnore: OpenWikiIgnore,
+  baseGitHead?: string,
+  wikiPaths: RepositoryWikiPaths = DEFAULT_AGENT_WIKI_PATHS,
+): Promise<RepositoryCommitContext[]> {
+  if (!baseGitHead || openWikiIgnore.isActive) return [];
+
+  let stdout: string;
+  try {
+    // -z ends each commit with NUL, which a commit message cannot contain, and
+    // %s is always one line, so the sha/subject/body split cannot be forged.
+    ({ stdout } = await execFileAsync(
+      "git",
+      [
+        "--no-pager",
+        "log",
+        "-z",
+        "--no-merges",
+        "--no-show-signature",
+        `--max-count=${COMMIT_CONTEXT_MAX_COMMITS}`,
+        "--format=%H%n%s%n%b",
+        `${baseGitHead}..HEAD`,
+        // Generated wiki commits are not source intent and would use up the cap.
+        "--",
+        ".",
+        `:(exclude)${wikiPaths.directory}`,
+      ],
+      { cwd, maxBuffer: 4 * 1024 * 1024 },
+    ));
+  } catch {
+    // Commit text is planner assistance, like changed paths.
+    return [];
+  }
+
+  const commits: RepositoryCommitContext[] = [];
+  let remaining = COMMIT_CONTEXT_MAX_TOTAL_CHARS;
+  for (const record of stdout.split("\0")) {
+    if (remaining <= 0) break;
+    const [sha = "", subject = "", ...bodyLines] = record.trim().split("\n");
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/u.test(sha.trim())) continue;
+    const cleanSubject = truncateCodePoints(
+      stripControlCharacters(subject).trim(),
+      Math.min(COMMIT_CONTEXT_MAX_SUBJECT_CHARS, remaining),
+    );
+    remaining -= cleanSubject.length;
+    const body = truncateCodePoints(
+      stripControlCharacters(bodyLines.join("\n"))
+        .replace(/\n{3,}/gu, "\n\n")
+        .trim(),
+      Math.min(COMMIT_CONTEXT_MAX_BODY_CHARS, Math.max(remaining, 0)),
+    );
+    remaining -= body.length;
+    commits.push({ sha: sha.trim(), subject: cleanSubject, body });
+  }
+  return commits;
+}
+
+/**
+ * Removes control characters from commit text, keeping tab and newline.
+ *
+ * @param value - Raw commit subject or body.
+ * @returns Text without the rest of C0, DEL and C1.
+ */
+function stripControlCharacters(value: string): string {
+  return (
+    value
+      .replace(/\r/gu, "")
+      // eslint-disable-next-line no-control-regex
+      .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu, "")
+  );
+}
+
+/**
+ * Truncates text without splitting a surrogate pair.
+ *
+ * @param value - Text to shorten.
+ * @param limit - Most code points to keep.
+ * @returns The text, with an ellipsis when it was shortened.
+ */
+function truncateCodePoints(value: string, limit: number): string {
+  const points = Array.from(value);
+  return points.length <= limit ? value : `${points.slice(0, limit).join("")}…`;
 }
 
 /**
@@ -968,9 +1257,20 @@ async function getChangedPathsSinceLastUpdate(
     .filter(Boolean);
 }
 
-function isOpenWikiPath(changedPath: string): boolean {
+/**
+ * Determines whether a repository-relative path belongs to the generated wiki.
+ *
+ * @param changedPath - Repository-relative changed path.
+ * @param wikiPaths - Actual repository wiki path policy.
+ * @returns Whether the path is the wiki root or one of its descendants.
+ */
+function isOpenWikiPath(
+  changedPath: string,
+  wikiPaths: RepositoryWikiPaths,
+): boolean {
   return (
-    changedPath === OPEN_WIKI_DIR || changedPath.startsWith(`${OPEN_WIKI_DIR}/`)
+    changedPath === wikiPaths.directory ||
+    changedPath.startsWith(`${wikiPaths.directory}/`)
   );
 }
 

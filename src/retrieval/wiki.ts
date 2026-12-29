@@ -1,13 +1,17 @@
 import { marked, type Token, type Tokens } from "marked";
 import { ClaimsStore } from "../claims/brains/code/store.js";
 import { normalizeWikiPagePath } from "../claims/brains/code/paths.js";
-import { parseFrontmatterFields } from "../okf/frontmatter.js";
+import {
+  isCurrentOkfStatus,
+  parseFrontmatterFields,
+} from "../okf/frontmatter.js";
 import {
   resolveReadableWiki,
   resolveWikiSearchScope,
   type WikiWorkspaceRequired,
   type WikiWorkspaceSummary,
 } from "../linking/wiki-workspaces.js";
+import { RepositoryWikiPaths } from "../repository-wiki/paths.js";
 
 /**
  * Shared request and response bounds for repository wiki retrieval.
@@ -85,12 +89,6 @@ const STOP_WORDS = new Set(
     " ",
   ),
 );
-
-/**
- * Stable correction guidance for pages outside the public retrieval surface.
- */
-const INVALID_WIKI_PAGE_MESSAGE =
-  "Page must be a non-structural Markdown path below openwiki/.";
 
 /**
  * Readable anchor for the heading whose GitHub slug is empty, such as `## 🚀`.
@@ -212,6 +210,73 @@ export interface WikiReadRequest {
    * Omitted to read the repository where retrieval began.
    */
   wiki?: string;
+
+  /**
+   * Whether to include the page's recorded provenance.
+   *
+   * @default false
+   */
+  includeProvenance?: boolean;
+}
+
+/**
+ * One recorded OKF source entry exposed alongside a page read.
+ */
+export interface WikiProvenanceSource {
+  /**
+   * Optional author-supplied source identifier.
+   */
+  id?: string;
+
+  /**
+   * Source resource recorded in page frontmatter.
+   */
+  resource: string;
+}
+
+/**
+ * One recorded evidence resource and version owned by a page Claim.
+ */
+export interface WikiProvenanceEvidence {
+  /**
+   * Stable resolver-owned source identity.
+   */
+  resource: string;
+
+  /**
+   * Opaque resolver-owned version observed when the Claim was established.
+   */
+  version: string;
+}
+
+/**
+ * One page Claim reduced to its stable identity and recorded evidence.
+ */
+export interface WikiProvenanceClaim {
+  /**
+   * Stable OpenWiki-generated claim identifier.
+   */
+  id: string;
+
+  /**
+   * Recorded evidence references for this Claim.
+   */
+  evidence: WikiProvenanceEvidence[];
+}
+
+/**
+ * Recorded page-level provenance without a freshness or verification claim.
+ */
+export interface WikiProvenance {
+  /**
+   * Existing OKF frontmatter sources in authored order.
+   */
+  sources: WikiProvenanceSource[];
+
+  /**
+   * Claims persisted for this page with their recorded evidence versions.
+   */
+  claims: WikiProvenanceClaim[];
 }
 
 /**
@@ -242,6 +307,13 @@ export interface WikiReadResponse {
    * Complete selected sections in the caller's requested order.
    */
   sections: WikiReadSection[];
+
+  /**
+   * Recorded page-level provenance when explicitly requested.
+   *
+   * Omitted by default so an ordinary section read stays compact.
+   */
+  provenance?: WikiProvenance;
 
   /**
    * Linked wiki identity that supplied the page.
@@ -483,7 +555,10 @@ export async function searchWiki(
 
   const units: SearchUnit[] = [];
   for (const wiki of scope.wikis) {
-    const store = new ClaimsStore(wiki.root);
+    const store = new ClaimsStore(
+      wiki.root,
+      new RepositoryWikiPaths(wiki.wikiDirectory),
+    );
     for (const page of await store.discoverPages()) {
       if (!isRetrievableWikiPage(page)) continue;
       const markdown = await store.readMarkdown(page);
@@ -653,12 +728,11 @@ export async function readWikiSections(
   }
 
   const selectedWiki = await resolveReadableWiki(root, request.wiki?.trim());
-
-  const normalizedPage = normalizeRetrievableWikiPage(request.page);
+  const wikiPaths = new RepositoryWikiPaths(selectedWiki.wikiDirectory);
+  const normalizedPage = normalizeRetrievableWikiPage(request.page, wikiPaths);
   const requested = request.sections.map(normalizeSectionAnchor);
-  const markdown = await new ClaimsStore(selectedWiki.root).readMarkdown(
-    normalizedPage,
-  );
+  const store = new ClaimsStore(selectedWiki.root, wikiPaths);
+  const markdown = await store.readMarkdown(normalizedPage);
   const body = markdownBody(markdown);
   const tokens = marked.lexer(body);
   const available = new Map(
@@ -678,8 +752,47 @@ export async function readWikiSections(
       content: available.get(section) as string,
     })),
   };
+  if (request.includeProvenance) {
+    response.provenance = await readPageProvenance(
+      store,
+      normalizedPage,
+      markdown,
+    );
+  }
   if (request.wiki !== undefined) response.wiki = selectedWiki.id;
   return response;
+}
+
+/**
+ * Reads recorded page provenance without resolving or re-verifying evidence.
+ *
+ * The returned source strings and Claim evidence versions describe what the
+ * page and its persisted sidecar recorded. They do not assert that the
+ * referenced repository bytes still exist or match, nor that a Claim was
+ * semantically verified.
+ *
+ * @param store - Claims store for the selected repository wiki.
+ * @param page - Canonical virtual page path below `/openwiki`.
+ * @param markdown - Complete page Markdown already read through the store.
+ * @returns Existing frontmatter sources and persisted Claim evidence.
+ */
+async function readPageProvenance(
+  store: ClaimsStore,
+  page: string,
+  markdown: string,
+): Promise<WikiProvenance> {
+  const fields = parseFrontmatterFields(markdown) ?? {};
+  const persisted = await store.loadPage(page);
+  return {
+    sources: provenanceSources(fields),
+    claims: (persisted?.claims ?? []).map(({ id, evidence }) => ({
+      id,
+      evidence: evidence.map(({ resource, version }) => ({
+        resource,
+        version,
+      })),
+    })),
+  };
 }
 
 /**
@@ -708,14 +821,14 @@ function searchUnits(
   wiki: string,
 ): SearchUnit[] {
   const fields = parseFrontmatterFields(markdown) ?? {};
-  if (fields.status === "deprecated") return [];
+  if (!isCurrentOkfStatus(fields.status)) return [];
   const body = markdownBody(markdown);
   if (!body) return [];
 
   const relativePage = page.slice(1);
   const title = stringField(fields.title) ?? relativePage;
   const description = stringField(fields.description) ?? "";
-  const tags = stringArray(fields.tags);
+  const tags = tagList(fields.tags);
   const sourcePaths = sourceResources(fields).map(repositoryPathFromResource);
   const tokens = marked.lexer(body);
   const headings = headingSections(tokens);
@@ -998,23 +1111,37 @@ function repositoryPathFromResource(value: string): string {
  * Normalizes a caller-supplied page to the public retrieval subset.
  *
  * @param page - Repository-relative wiki page selected from search.
- * @returns Canonical virtual page path beginning with `/openwiki/`.
+ * @param wikiPaths - Selected repository's physical wiki path policy.
+ * @returns Canonical page path beginning with the configured wiki root.
  * @throws {WikiRetrievalError} When the path is structural, hidden, or unsafe.
  */
-function normalizeRetrievableWikiPage(page: string): string {
+function normalizeRetrievableWikiPage(
+  page: string,
+  wikiPaths: RepositoryWikiPaths,
+): string {
   let normalized: string;
   try {
-    normalized = normalizeWikiPagePath(page);
+    normalized = normalizeWikiPagePath(page, wikiPaths);
   } catch {
-    throw new WikiRetrievalError(INVALID_WIKI_PAGE_MESSAGE);
+    throw new WikiRetrievalError(invalidWikiPageMessage(wikiPaths));
   }
   if (
     page.trim().length > WIKI_RETRIEVAL_LIMITS.pageCharacters ||
     !isRetrievableWikiPage(normalized)
   ) {
-    throw new WikiRetrievalError(INVALID_WIKI_PAGE_MESSAGE);
+    throw new WikiRetrievalError(invalidWikiPageMessage(wikiPaths));
   }
   return normalized;
+}
+
+/**
+ * Builds correction guidance for pages outside one wiki's public surface.
+ *
+ * @param wikiPaths - Selected repository's physical wiki path policy.
+ * @returns Stable path guidance naming the configured repository directory.
+ */
+function invalidWikiPageMessage(wikiPaths: RepositoryWikiPaths): string {
+  return `Page must be a non-structural Markdown path below ${wikiPaths.directory}/.`;
 }
 
 /**
@@ -1075,13 +1202,18 @@ function normalizeSectionAnchor(value: string): string {
 /**
  * Produces the GitHub-compatible base anchor for one Markdown heading.
  *
+ * Combining marks stay in the anchor, as they do on GitHub, so vowel signs in
+ * scripts such as Devanagari or Thai and decomposed accents survive. Emoji
+ * variation selectors are still dropped so emoji-only headings keep their
+ * readable fallback anchors.
+ *
  * @param heading - Parsed Markdown heading.
  * @returns Lowercase anchor before duplicate suffixing.
  */
 function headingSlug(heading: Tokens.Heading): string {
   return inlineHeadingText(heading.tokens)
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}_\s-]/gu, "")
+    .replace(/[^\p{L}\p{M}\p{N}_\s-]|\p{Variation_Selector}/gu, "")
     .replace(/ /gu, "-");
 }
 
@@ -1117,6 +1249,26 @@ function markdownBody(markdown: string): string {
 }
 
 /**
+ * Extracts all recorded OKF source entries for public provenance.
+ *
+ * @param fields - Parsed frontmatter fields.
+ * @returns Bounded source identities and resources in authored order.
+ */
+function provenanceSources(
+  fields: Record<string, unknown>,
+): WikiProvenanceSource[] {
+  if (!Array.isArray(fields.sources)) return [];
+  return fields.sources.flatMap((value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const entry = value as Record<string, unknown>;
+    const resource = stringField(entry.resource);
+    if (!resource) return [];
+    const id = stringField(entry.id);
+    return [{ ...(id ? { id } : {}), resource }];
+  });
+}
+
+/**
  * Extracts repository source URIs from parsed OKF frontmatter.
  *
  * @param fields - Parsed frontmatter fields.
@@ -1144,12 +1296,14 @@ function stringField(value: unknown): string | undefined {
 }
 
 /**
- * Narrows a frontmatter field to its string array members.
+ * Reads a frontmatter `tags` value as a list of string tags. A scalar string is
+ * one tag and is never split at commas (OKF §11.2 rule 2).
  *
  * @param value - Unknown parsed frontmatter value.
- * @returns String members in their original order.
+ * @returns String tags in their original order.
  */
-function stringArray(value: unknown): string[] {
+function tagList(value: unknown): string[] {
+  if (typeof value === "string") return value.trim() ? [value] : [];
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string")
     : [];
